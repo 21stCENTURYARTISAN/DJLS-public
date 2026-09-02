@@ -1939,6 +1939,7 @@ async function startAudio(){
   if(!ctx)ctx=new(window.AudioContext||window.webkitAudioContext)();
   unlock();try{await ctx.resume();}catch(e){}
   ensureLeadWorklet(); // load the LEAD voice AudioWorklet (idempotent)
+  ensureFxWorklet();   // load the master-FX AudioWorklet (idempotent)
   if(ready)return;
   mComp=ctx.createDynamicsCompressor();
   mLimiter=ctx.createDynamicsCompressor();
@@ -2266,11 +2267,13 @@ function trigSnare(t,outBus,vel=1){
   const be=ctx.createGain();nodes.push(be);
   be.gain.setValueAtTime(0,t);be.gain.linearRampToValueAtTime(.8,t+.004);
   be.gain.exponentialRampToValueAtTime(.0001,t+d);
-  // Noise layer — bandpass filtered white noise for snare body
-  const nl=Math.floor(ctx.sampleRate*(d+.1));
-  const nb=ctx.createBuffer(1,nl,ctx.sampleRate);
-  const nd=nb.getChannelData(0);for(let i=0;i<nl;i++)nd[i]=Math.random()*2-1;
-  const ns=ctx.createBufferSource();ns.buffer=nb;
+  // Noise layer - bandpass filtered white noise for snare body.
+  // Reads the shared 1 s _noiseCache at a random offset instead of allocating and
+  // filling a fresh buffer per hit: that was ~19k Math.random() calls on the main
+  // thread inside the scheduler tick, and the reason the snare had to be deferred.
+  const nDur=d+.15;
+  const nOff=Math.random()*Math.max(0,(_noiseCache?_noiseCache.duration:1)-nDur);
+  const ns=ctx.createBufferSource();ns.buffer=_noiseCache;
   const nf=ctx.createBiquadFilter();nf.type='bandpass';nf.frequency.value=Math.max(800,snBody*6);nf.Q.value=1.0;nodes.push(nf);
   const ne=ctx.createGain();nodes.push(ne);
   ne.gain.setValueAtTime(0,t);ne.gain.linearRampToValueAtTime(.65,t+.003);
@@ -2287,7 +2290,7 @@ function trigSnare(t,outBus,vel=1){
   const dst=outBus||chBusses[1];
   be.connect(dr);ne.connect(dr);dr.connect(eqM);eqM.connect(og);og.connect(dst);
   const rv=mkRvb(P.snareReverb,nodes,dst);if(rv)og.connect(rv);
-  bo.start(t);bo.stop(t+d+.12);ns.start(t);
+  bo.start(t);bo.stop(t+d+.12);ns.start(t,nOff,nDur);
   autoClean([bo,ns],nodes,2.2,1);
 }
 
@@ -2692,6 +2695,34 @@ function trigLeadFallback(t,freq,cs,acc,dst,vel=1){
 let bpm=132,nst=0,schedTimer=null,lastRuntimeErr=0;
 function sDur(){return(60/bpm)/4;}
 
+/* How far ahead notes are handed to Web Audio, and how often the scheduler
+   wakes to top that window up. 0.12 s on a 25 ms tick was fine on an idle page
+   but left no slack once the main thread had work to do. 0.25 s on a 50 ms tick
+   costs nothing and doubles the margin. */
+const SCHED_LOOKAHEAD=0.25, SCHED_TICK_MS=50;
+
+/* The tick used to be a plain setTimeout, which browsers clamp to >=1 s in a
+   background tab - long enough for the lookahead to run dry and the sequencer
+   to stall. A Worker's timer is not clamped the same way, so the tick keeps
+   arriving. Blob URL first (data: workers are rejected by Chrome), then data:,
+   then no worker at all: the setTimeout path in scheduler()'s finally block is
+   the fallback, so a sandboxed iframe or in-app webview that blocks workers
+   behaves exactly as it does today. */
+let schedWorker=null, schedWorkerTried=false;
+function schedClock(){
+  if(schedWorkerTried)return schedWorker;
+  schedWorkerTried=true;
+  const src='let t=null;onmessage=function(e){if(t){clearInterval(t);t=null;}'
+          + 'if(e.data&&e.data.go)t=setInterval(function(){postMessage(0);},e.data.ms);};';
+  const tryUrl=(u)=>{const w=new Worker(u);w.onmessage=()=>{if(playing)scheduler();};return w;};
+  try{ schedWorker=tryUrl(URL.createObjectURL(new Blob([src],{type:'application/javascript'}))); }
+  catch(e){
+    try{ schedWorker=tryUrl('data:application/javascript;base64,'+btoa(src)); }
+    catch(e2){ schedWorker=null; }
+  }
+  return schedWorker;
+}
+
 function reportRuntimeError(scope,e){
   const now=Date.now();
   console.error('[runtime]',scope,e);
@@ -2703,9 +2734,34 @@ function reportRuntimeError(scope,e){
 window.addEventListener('error',e=>reportRuntimeError('ui',e.error||e.message));
 window.addEventListener('unhandledrejection',e=>reportRuntimeError('promise',e.reason||e));
 
-function deferTrigger(fn,t,lead=0.006){
-  const ms=Math.max(0,(t-ctx.currentTime-lead)*1000);
-  setTimeout(()=>{try{fn(t);}catch(e){reportRuntimeError('defer',e);}},ms);
+/* Visual event queue - drained by the VU rAF against the audio clock.
+   Replaces the per-note setTimeout storm (three timers per note plus one per
+   step). At six channels of 16ths that was 200+ timers/sec competing with the
+   25 ms scheduler tick on the same thread, which is what made the snare's
+   6 ms deferred-trigger window unreliable. */
+const visQ=[];
+const ledOnUntil=new Float64Array(8);
+let fStepEl=null;
+function visDrain(){
+  if(!visQ.length)return;
+  const now=ctx?ctx.currentTime:0;
+  // Swing pushes odd steps late within a single scheduler tick, so the queue is
+  // not strictly ordered. Sort so visuals fire in time order as they used to.
+  if(visQ.length>1)visQ.sort((a,b)=>a.t-b.t);
+  let w=0;
+  for(let i=0;i<visQ.length;i++){
+    const e=visQ[i];
+    if(e.t<=now){try{e.fn();}catch(err){reportRuntimeError('vis',err);}}
+    else visQ[w++]=e;
+  }
+  visQ.length=w;
+}
+function visClear(){visQ.length=0;ledOnUntil.fill(0);}
+function visPush(t,fn){
+  // A backgrounded tab pauses rAF while the scheduler keeps ticking; drop the
+  // oldest pending visuals rather than growing without bound.
+  if(visQ.length>=256)visQ.splice(0,visQ.length-255);
+  visQ.push({t,fn});
 }
 
 function fireNote(ci,s,t){
@@ -2717,31 +2773,30 @@ function fireNote(ci,s,t){
   const deg=seqState.deg[ci][s],acc=seqState.acc[ci][s],cut=seqState.cut[ci][s];
   const vol=(seqState.vol&&seqState.vol[ci]&&typeof seqState.vol[ci][s]==='number')?seqState.vol[ci][s]:1;
   if(ci===0)trigKick(t,undefined,vol);
-  else if(ci===1)deferTrigger((tt)=>trigSnare(tt,undefined,vol),t);
+  else if(ci===1)trigSnare(t,undefined,vol);
   else if(ci===2)trigHat(t,deg,acc,undefined,vol); // deg=subdiv, acc=open/closed
   else if(ci===3)trigBass(t,d2f(deg,'bassOct'),cut,undefined,vol);
   else if(ci===4)trigLead2(t,d2f(deg,'leadOct'),cut,acc,undefined,vol);
   else if(ci===5)trigArp(t,d2f(deg,'arpOct'),cut,undefined,vol);
   // ci 6 (PAD) / 7 (TEABAG) are parked — never fired (VIS_CH=6).
-  const ms=Math.max(0,(t-ctx.currentTime)*1000);
   const volKey=PD[CH[ci].id][0][1];
-  setTimeout(()=>{vuPeaks[ci]=P[volKey]||0;},ms);
   const led=ledEls[ci];
-  if(led)setTimeout(()=>{led.classList.add('lit');setTimeout(()=>led.classList.remove('lit'),90);},ms);
   const row=stepCells[ci];
-  if(row){
-    setTimeout(()=>{
+  visPush(t,()=>{
+    vuPeaks[ci]=P[volKey]||0;
+    if(led){led.classList.add('lit');ledOnUntil[ci]=ctx.currentTime+0.09;}
+    if(row){
       if(row._p!=null&&row[row._p])row[row._p].son.classList.remove('cur');
       if(row[s]){row[s].son.classList.add('cur');row._p=s;}
-    },ms);
-  }
+    }
+  });
 }
  
 function scheduler(){
   if(!playing||!ctx)return;
   try{
     if(ctx.state==='suspended')ctx.resume();
-    while(nst<ctx.currentTime+.12){
+    while(nst<ctx.currentTime+SCHED_LOOKAHEAD){
       for(let ci=0;ci<VIS_CH;ci++){
         const len=Math.max(1,chLen[ci]||1);
         const s=chStep[ci]%len;
@@ -2755,27 +2810,36 @@ function scheduler(){
       for(let ci=0;ci<8;ci++)chStep[ci]++;
       try{if(window._djA_tick)window._djA_tick(nst);}catch(e){reportRuntimeError('deck A',e);}
       try{if(window._djB_tick)window._djB_tick(nst);}catch(e){reportRuntimeError('deck B',e);}
-      const s0=(chStep[0]-1)%Math.max(1,chLen[0]||1),t2=nst;
-      setTimeout(()=>{if(playing)document.getElementById('fStep').textContent=s0+1;},
-        Math.max(0,(t2-ctx.currentTime)*1000));
+      const s0=(chStep[0]-1)%Math.max(1,chLen[0]||1);
+      visPush(nst,()=>{
+        if(!playing)return;
+        if(!fStepEl)fStepEl=document.getElementById('fStep');
+        if(fStepEl)fStepEl.textContent=s0+1;
+      });
       nst+=sDur();
     }
   }catch(e){
     reportRuntimeError('scheduler',e);
     nst=ctx.currentTime+.05;
   }finally{
-    if(playing)schedTimer=setTimeout(scheduler,25);
+    // Only self-reschedule when there is no worker clock driving the tick.
+    if(playing&&!schedWorker)schedTimer=setTimeout(scheduler,SCHED_TICK_MS);
   }
 }
  
 function startSeq(){
+  visClear();
   for(let ci=0;ci<8;ci++)chStep[ci]=0;
   nst=ctx.currentTime+.05;
   if(schedTimer){clearTimeout(schedTimer);schedTimer=null;}
-  schedTimer=setTimeout(scheduler,0);
+  const w=schedClock();
+  if(w)w.postMessage({go:true,ms:SCHED_TICK_MS});
+  scheduler();   // fill the first lookahead window now, don't wait for a tick
 }
 function stopSeq(){
   if(schedTimer){clearTimeout(schedTimer);schedTimer=null;}
+  if(schedWorker)schedWorker.postMessage({go:false});
+  visClear();
   // FIX #2: reset portamento slides so first note after stop doesn't sweep from stale freq
   bsSlide=55;ldSlide=110;lastBassTrigT=-999;lastLeadTrigT=-999;
   document.getElementById('fStep').textContent='--';
@@ -2794,7 +2858,13 @@ function startVU(){
   if(vuRaf)return;
   function p(){
     if(!playing){CH.forEach((_,ci)=>{vuPeaks[ci]=0;setVU(ci,0);});vuRaf=null;return;}
+    visDrain();
+    const now=ctx?ctx.currentTime:0;
     CH.forEach((_,ci)=>{
+      if(ledOnUntil[ci]&&now>=ledOnUntil[ci]){
+        ledOnUntil[ci]=0;
+        const l=ledEls[ci];if(l)l.classList.remove('lit');
+      }
       setVU(ci,vuPeaks[ci]);
       vuPeaks[ci]*=0.82;
     });
@@ -2807,11 +2877,17 @@ function stopVU(){
   CH.forEach((_,ci)=>setVU(ci,0));
 }
 const VU_CFG=[['red',0],['orange',-3],['orange',-6],['green',-12],['green',-18],['green',-24],['green',-30],['green',-36],['green',-42],['green',-48],['green',-54],['green',-60]];
+const _vuLast=new Int8Array(8).fill(-1);
 function setVU(ci,lv){
   const el=vuEls[ci];if(!el)return;
   const db=lv>0.0001?20*Math.log10(lv):-Infinity;
+  // VU_CFG descends (index 0 = top bulb, 0 dB), so `db >= threshold` holds for
+  // a suffix: k is the first lit bulb, everything below it lights too.
+  let k=0;while(k<12&&db<VU_CFG[k][1])k++;
+  if(_vuLast[ci]===k)return;   // no DOM write unless the meter actually moved
   const bulbs=el.children;
-  for(let i=0;i<12;i++)bulbs[i].classList.toggle('lit',db>=VU_CFG[i][1]);
+  for(let i=0;i<12;i++)bulbs[i].classList.toggle('lit',i>=k);
+  _vuLast[ci]=k;
 }
  
 /* ═══════════════════════════════════════════════════════════
@@ -3672,7 +3748,7 @@ function buildMixer(){
     // VU bulbs
     const vuC=document.createElement('div');vuC.className='vu-bulbs';
     VU_CFG.forEach(([col])=>{const b=document.createElement('div');b.className='vu-bulb '+col;vuC.appendChild(b);});
-    div.appendChild(vuC);vuEls[ci]=vuC;
+    div.appendChild(vuC);vuEls[ci]=vuC;_vuLast[ci]=-1; // fresh bulbs - invalidate the setVU cache
  
     wrap.appendChild(div);
   });
@@ -4912,11 +4988,138 @@ setInterval(()=>{if(playing)saveBackup();},30000);
    on() / off() / update(). Releases use linearRamp + final
    setValueAtTime so they end at exactly zero (no residual click).
 ═══════════════════════════════════════════════════════════ */
+/* ═══════════════════════════════════════════════════════════
+   MASTER-FX AUDIOWORKLET
+   CRUSH / GLCH / LOOP used to run on ScriptProcessorNodes, i.e. on the MAIN
+   thread, at 512 / 256 / 256 frames. At 256 frames the budget is 5.3 ms, so any
+   main-thread stall longer than that was an audible dropout - and the sequencer,
+   the rAF and every DOM write live on that same thread. These processors run on
+   the audio thread instead, where nothing the UI does can interrupt them.
+
+   Params arrive by postMessage (only on engage / knob move), never polled from
+   the main thread. SIZE is resolved to seconds on the main thread before it is
+   posted, so the worklet never needs to know the BPM.
+
+   The ScriptProcessor versions are KEPT as a fallback: this page also ships
+   inside an iframe on the website and inside the Instagram in-app webview,
+   where AudioWorklet can be unavailable. Behaviour is identical either way.
+═══════════════════════════════════════════════════════════ */
+const FX_WORKLET_SRC = `
+class FxBase extends AudioWorkletProcessor {
+  constructor(o){
+    super();
+    this.p = (o && o.processorOptions && o.processorOptions.p) || {};
+    this.active = false; this.resnap = false;
+    this.port.onmessage = e => {
+      const d = e.data || {};
+      if(d.p) for(const k in d.p) this.p[k] = d.p[k];
+      if(d.active !== undefined) this.active = !!d.active;
+      if(d.resnap) this.resnap = true;
+    };
+  }
+  io(inputs, outputs){
+    const out = outputs[0];
+    if(!out || !out.length) return null;
+    const inp = inputs[0];
+    const oL = out[0], oR = out[1] || out[0];
+    if(!inp || !inp.length || !inp[0]){ oL.fill(0); if(out[1]) out[1].fill(0); return null; }
+    return { iL: inp[0], iR: inp[1] || inp[0], oL, oR, n: oL.length };
+  }
+}
+
+class GurCrush extends FxBase {
+  constructor(o){ super(o); this.phase=0; this.hL=0; this.hR=0; }
+  process(inputs, outputs){
+    const b = this.io(inputs, outputs); if(!b) return true;
+    const bits = Math.max(1, Math.round(this.p.bits || 4));
+    const step = Math.pow(2, bits - 1);
+    const hold = Math.max(1, Math.round(this.p.hold || 8));
+    for(let i=0;i<b.n;i++){
+      if(this.phase % hold === 0){
+        this.hL = Math.round(b.iL[i]*step)/step;
+        this.hR = Math.round(b.iR[i]*step)/step;
+      }
+      b.oL[i]=this.hL; b.oR[i]=this.hR; this.phase++;
+    }
+    return true;
+  }
+}
+
+// Shared ring-buffer stutter. GLCH resamples the loop (PITCH); LOOP reads it at
+// unity. Both keep recording whenever they are connected, because the snap
+// reads BACKWARDS from the write head - the loop you capture is the audio that
+// already went past, so the ring can never be allowed to go stale.
+class RingStutter extends FxBase {
+  constructor(o, seconds, pitched){
+    super(o);
+    this.BUF = Math.floor(sampleRate * seconds);
+    this.ringL = new Float32Array(this.BUF);
+    this.ringR = new Float32Array(this.BUF);
+    this.pitched = pitched;
+    this.w=0; this.started=false; this.ls=0; this.ll=0; this.ri=0; this.rf=0;
+  }
+  process(inputs, outputs){
+    const b = this.io(inputs, outputs); if(!b) return true;
+    const BUF=this.BUF, ringL=this.ringL, ringR=this.ringR;
+    const pitch = this.pitched ? (this.p.pitch || 1) : 1;
+    for(let i=0;i<b.n;i++){
+      ringL[this.w]=b.iL[i]; ringR[this.w]=b.iR[i]; this.w=(this.w+1)%BUF;
+      if(this.active){
+        if(!this.started || this.resnap){
+          this.started=true; this.resnap=false;
+          const sz = this.p.sizeSec || 0.08;
+          this.ll = Math.max(64, Math.min(BUF, Math.floor(sampleRate*sz)));
+          this.ls = (this.w - this.ll + BUF) % BUF;
+          this.ri=0; this.rf=0;
+        }
+        const idx=(this.ls + (this.ri|0)) % BUF;
+        b.oL[i]=ringL[idx]; b.oR[i]=ringR[idx];
+        if(this.pitched){ this.rf += pitch; while(this.rf>=1){ this.ri++; this.rf--; } }
+        else this.ri++;
+        if(this.ri>=this.ll) this.ri=0;
+      } else { this.started=false; b.oL[i]=0; b.oR[i]=0; }
+    }
+    return true;
+  }
+}
+class GurGlitch extends RingStutter { constructor(o){ super(o, 0.5, true); } }
+class GurLoop   extends RingStutter { constructor(o){ super(o, 4.5, false); } }
+
+registerProcessor('gur-crush', GurCrush);
+registerProcessor('gur-glitch', GurGlitch);
+registerProcessor('gur-loop', GurLoop);
+`;
+let fxWorkletReady=false, fxWorkletTried=false;
+function ensureFxWorklet(){
+  if(fxWorkletTried||!ctx||!ctx.audioWorklet)return;
+  fxWorkletTried=true;
+  // data: URL, not blob: - same opaque-origin constraint as the lead voice.
+  const load=(url)=>ctx.audioWorklet.addModule(url).then(()=>{fxWorkletReady=true;});
+  try{
+    load('data:application/javascript;base64,'+btoa(unescape(encodeURIComponent(FX_WORKLET_SRC)))).catch(()=>{
+      try{ load(URL.createObjectURL(new Blob([FX_WORKLET_SRC],{type:'application/javascript'}))).catch(e=>console.warn('fx worklet failed',e)); }
+      catch(e){ console.warn('fx worklet blob error',e); }
+    });
+  }catch(e){console.warn('fx worklet load error',e);}
+}
+
+
 window.fxRack = (function(){
   let _dryG = null, _dryDelay = null;
   let _lastSrc = null, _lastDst = null;
-  // ScriptProcessor at 256 samples ≈ 5.3ms + ~3ms render-quantum buffering ≈ 8ms.
-  // Insert a matching delay on the dry path so dry and wet stay phase-aligned.
+  let _dryLat = 0, _dryTeardownT = null, _dryWasConnected = false;
+  // ScriptProcessor at 256 samples is ~5.3ms + ~3ms render-quantum buffering,
+  // so ~8ms. Insert a matching delay on the dry path so dry and wet stay
+  // phase-aligned. Only the FX that actually run a ScriptProcessor declare a
+  // `dryLat`; everything else is latency-free and gets a straight-through bus.
+  //
+  // Two rules make this safe for live use:
+  //  1. The delay time is FIXED for the life of a bus. Changing it on a running
+  //     DelayNode resamples the signal, which smeared the whole master every
+  //     time you switched effect. A different latency rebuilds the bus instead.
+  //  2. The bus is torn down after release, so the master path goes back to a
+  //     direct connection with zero added latency when no FX is held. It used
+  //     to be spliced in on the first press and left there for the session.
   const DRY_LATENCY_S = 0.008;
 
   function _fxRoute(){
@@ -4931,36 +5134,82 @@ window.fxRack = (function(){
   }
   function _fxSrc() { const r=_fxRoute();return r&&r.src; }
   function _fxDst() { const r=_fxRoute();return r&&r.dst; }
+  // Build an effect's DSP node: AudioWorklet when the module loaded (audio
+  // thread), ScriptProcessor otherwise (main thread). Same 2-in / 2-out shape.
+  function _makeFxNode(procName, spFrames, spHandler){
+    if(fxWorkletReady && ctx.audioWorklet){
+      try{
+        const n = new AudioWorkletNode(ctx, procName,
+          {numberOfInputs:1, numberOfOutputs:1, outputChannelCount:[2]});
+        n._wk = true; return n;
+      }catch(e){ console.warn('fx worklet node failed, using ScriptProcessor', e); }
+    }
+    const sp = ctx.createScriptProcessor(spFrames, 2, 2);
+    sp.onaudioprocess = spHandler; sp._wk = false;
+    return sp;
+  }
+  // A worklet is fed by message; the ScriptProcessor fallback reads p[] live.
+  function _postFx(node, msg){ if(node && node._wk) try{ node.port.postMessage(msg); }catch(e){} }
+  // A worklet sits in the render graph with no added latency, so only the
+  // ScriptProcessor fallback needs the dry path delayed to match.
+  function _latFor(spLat){ return fxWorkletReady ? 0 : spLat; }
+  // Detach an idle effect so it stops processing. Safe ONLY for effects with no
+  // pre-roll state; a later press reconnects it through _build().
+  function _suspendFx(fx, afterMs){
+    if(fx._suspT) clearTimeout(fx._suspT);
+    fx._suspT = setTimeout(()=>{
+      fx._suspT = null;
+      if(held && FX[cur] === fx) return;
+      if(fx._n && fx._lastSrc){ try{ fx._lastSrc.disconnect(fx._n.sp); }catch(e){} }
+    }, afterMs);
+  }
 
   function _ensureDryBus(latencyS){
     const src = _fxSrc(), dst = _fxDst();
     if(!ctx || !src) return;
-    const lS = (latencyS === undefined) ? DRY_LATENCY_S : latencyS;
-    
-    if(_dryG && _lastSrc === src && _lastDst === dst) {
-      if(Math.abs(_dryDelay.delayTime.value - lS) > 0.0001) {
-        _dryDelay.delayTime.setTargetAtTime(lS, ctx.currentTime, 0.01);
-      }
-      return;
-    }
-    
+    const lS = Math.max(0, latencyS || 0);
+
+    if(_dryTeardownT){ clearTimeout(_dryTeardownT); _dryTeardownT = null; }
+
+    // Same route AND same latency: reuse. Re-pressing an effect inside the
+    // teardown window is therefore free - no rebuild, no artifact.
+    if(_dryG && _lastSrc === src && _lastDst === dst && Math.abs(_dryLat - lS) <= 0.0001) return;
+
     if(_dryG) _teardownDryBus();
-    
+
     _dryDelay = ctx.createDelay(0.05);
     _dryDelay.delayTime.value = lS;
     _dryG = ctx.createGain(); _dryG.gain.value = 1;
-    
-    _lastSrc = src; _lastDst = dst;
-    try { src.disconnect(dst); } catch(e) {}
+
+    _lastSrc = src; _lastDst = dst; _dryLat = lS;
+    // Record whether src->dst was a real edge. For master FX it is (mGain ->
+    // destination); for a per-channel FX it is NOT - a channel bus feeds
+    // liveOutBus, not mComp - so the disconnect throws and the dry bus ends up
+    // ADDED alongside the existing path rather than spliced into it. Teardown
+    // must then not invent an edge that was never there.
+    _dryWasConnected = false;
+    try { src.disconnect(dst); _dryWasConnected = true; } catch(e) {}
     src.connect(_dryDelay); _dryDelay.connect(_dryG); _dryG.connect(dst);
   }
 
   function _teardownDryBus(){
+    if(_dryTeardownT){ clearTimeout(_dryTeardownT); _dryTeardownT = null; }
     if(!_dryG || !_lastSrc) return;
     try { _lastSrc.disconnect(_dryDelay); } catch(e) {}
     try { _dryG.disconnect(_lastDst); } catch(e) {}
-    try { _lastSrc.connect(_lastDst); } catch(e) {}
-    _dryG = null; _dryDelay = null; _lastSrc = null; _lastDst = null;
+    if(_dryWasConnected){ try { _lastSrc.connect(_lastDst); } catch(e) {} }
+    _dryWasConnected = false;
+    _dryG = null; _dryDelay = null; _lastSrc = null; _lastDst = null; _dryLat = 0;
+  }
+
+  // Release fades run up to 2.0 s (LOOP's FADE at max), and they ramp _dryG
+  // back to unity, so the bus must outlive the longest of them.
+  function _scheduleDryTeardown(){
+    if(_dryTeardownT) clearTimeout(_dryTeardownT);
+    _dryTeardownT = setTimeout(()=>{
+      _dryTeardownT = null;
+      if(!held && _dryG) _teardownDryBus();
+    }, 2600);
   }
 
   // exponential approach (for "feels live" param tweaks)
@@ -5019,7 +5268,6 @@ window.fxRack = (function(){
           dly.connect(wet);
           this._n={dly,fb,wet,lfo,lfoG};
         }
-        _ensureDryBus(0);
         this._lastSrc = src; this._lastDst = dst;
         src.connect(this._n.dly); this._n.wet.connect(dst);
       },
@@ -5044,23 +5292,24 @@ window.fxRack = (function(){
     },
     { // 1 — Bit crusher / sample-rate reducer
       name:'CRUSH',
+      get dryLat(){ return _latFor(DRY_LATENCY_S + 0.002); },
       p:[ {l:'BITS',mn:1,mx:10,d:4,step:1,fmt:v=>Math.round(v)+'b'},
           {l:'RATE',mn:1,mx:64,d:8,step:1,fmt:v=>'/'+Math.round(v)},
           MIX() ],
-      _n:null,
+      _n:null, _suspT:null,
+      _params(){ return {bits:this.p[0].v, hold:this.p[1].v}; },
       _build(){
         const src = _fxSrc(), dst = _fxDst();
-        if(this._n){
-          if(this._lastSrc === src && this._lastDst === dst) return;
+        if(this._suspT){ clearTimeout(this._suspT); this._suspT=null; }
+        if(this._n && (this._lastSrc !== src || this._lastDst !== dst)){
           try { this._lastSrc.disconnect(this._n.sp); } catch(e){}
           try { this._n.wet.disconnect(this._lastDst); } catch(e){}
-        } else {
-          // 512 buffer: stable on most CPUs while keeping latency ~10 ms.
-          const sp=ctx.createScriptProcessor(512,2,2);
-          const wet=ctx.createGain(); wet.gain.value=0;
+        }
+        if(!this._n){
           const self=this;
           let phase=0, hL=0, hR=0;
-          sp.onaudioprocess=e=>{
+          // 512 frames on the fallback path: stable on most CPUs, latency ~10 ms.
+          const sp=_makeFxNode('gur-crush',512,e=>{
             const bits=Math.max(1,Math.round(self.p[0].v));
             const step=Math.pow(2,bits-1);
             const hold=Math.max(1,Math.round(self.p[1].v));
@@ -5070,21 +5319,26 @@ window.fxRack = (function(){
               if(phase%hold===0){ hL=Math.round(iL[i]*step)/step; hR=Math.round(iR[i]*step)/step; }
               oL[i]=hL; oR[i]=hR; phase++;
             }
-          };
+          });
+          const wet=ctx.createGain(); wet.gain.value=0;
           sp.connect(wet);
           this._n={sp,wet};
         }
-        _ensureDryBus(DRY_LATENCY_S + 0.002);
         this._lastSrc = src; this._lastDst = dst;
+        // Duplicate connect() is a no-op, so this also re-hooks a suspended node.
         src.connect(this._n.sp); this._n.wet.connect(dst);
       },
       on(){ if(!ctx||!_fxSrc())return; this._build();
+        _postFx(this._n.sp,{p:this._params()});
         const t=ctx.currentTime, m=this.p[2].v;
         _ramp(this._n.wet.gain, 1*m, t, 0.02); _duck(_mixDry(m), t, 0.02); },
       update(){ if(this._n) this.on(); },
       off(){ if(!this._n||!ctx)return;
         const t=ctx.currentTime, dur=0.20;
-        _xfade(this._n.wet.gain, 0, t, dur); _duckX(1, t, dur); }
+        _xfade(this._n.wet.gain, 0, t, dur); _duckX(1, t, dur);
+        // CRUSH is stateless, so it can leave the graph entirely once it fades
+        // out. GLCH and LOOP cannot - see the note on their _build().
+        _suspendFx(this, dur*1000+120); }
     },
     { // 2 — Gate chopper / stepper (synced rhythmic mute)
       name:'GATE',
@@ -5092,7 +5346,7 @@ window.fxRack = (function(){
           {l:'DUTY',mn:0.05,mx:0.95,d:0.5,fmt:v=>(v*100).toFixed(0)+'%'},
           MIX() ],
       _saved:null, _timer:null, _held:false,
-      _build(){ _ensureDryBus(0); },
+      _build(){},   // latency is declared per FX via dryLat; the rack builds the bus
       _step(){
         const src = _fxSrc();
         if(!this._held||!ctx||!src) return;
@@ -5148,7 +5402,6 @@ window.fxRack = (function(){
           this._n={send,conv,wet};
           this._refreshIR();
         }
-        _ensureDryBus(0);
         this._lastSrc = src; this._lastDst = dst;
         src.connect(this._n.send); this._n.wet.connect(dst);
       },
@@ -5196,7 +5449,6 @@ window.fxRack = (function(){
           send.connect(dly); dly.connect(wet);
           this._n={send,dly,fb,hp,wet};
         }
-        _ensureDryBus(0);
         this._lastSrc = src; this._lastDst = dst;
         src.connect(this._n.send); this._n.wet.connect(dst);
       },
@@ -5224,25 +5476,25 @@ window.fxRack = (function(){
     },
     { // 5 — Glitch (short stutter loop, SIZE optionally synced)
       name:'GLCH', sync:true,
+      get dryLat(){ return _latFor(DRY_LATENCY_S); },
       p:[ {l:'SIZE',mn:0.005,mx:0.5,d:0.08,fmt:function(v){
               return this._fxRef && this._fxRef.synced ? _qBeatLabel(v) : (v*1000).toFixed(0)+'ms'; }},
           {l:'PITCH',mn:0.25,mx:4,d:1,fmt:v=>v.toFixed(2)+'x'},
           MIX() ],
       synced:false, _n:null, _active:false,
+      _params(){ return {sizeSec: this.synced ? _qBeat(this.p[0].v) : this.p[0].v, pitch: this.p[1].v}; },
       _build(){
         const src = _fxSrc(), dst = _fxDst();
-        if(this._n){
-          if(this._lastSrc === src && this._lastDst === dst) return;
+        if(this._n && (this._lastSrc !== src || this._lastDst !== dst)){
           try { this._lastSrc.disconnect(this._n.sp); } catch(e){}
           try { this._n.wet.disconnect(this._lastDst); } catch(e){}
-        } else {
+        }
+        if(!this._n){
           const SR=ctx.sampleRate, BUF=Math.floor(SR*0.5);
           const ringL=new Float32Array(BUF), ringR=new Float32Array(BUF);
           let w=0; const self=this;
           let started=false, ls=0, ll=0, ri=0, rf=0;
-          const sp=ctx.createScriptProcessor(256,2,2);
-          const wet=ctx.createGain(); wet.gain.value=0;
-          sp.onaudioprocess=e=>{
+          const sp=_makeFxNode('gur-glitch',256,e=>{
             const iL=e.inputBuffer.getChannelData(0), iR=e.inputBuffer.getChannelData(1);
             const oL=e.outputBuffer.getChannelData(0), oR=e.outputBuffer.getChannelData(1);
             for(let i=0;i<iL.length;i++){
@@ -5252,7 +5504,7 @@ window.fxRack = (function(){
                   started=true; self._resnap=false;
                   const sz = self.synced ? _qBeat(self.p[0].v) : self.p[0].v;
                   ll=Math.max(64,Math.floor(SR*sz));
-                  ls=(w-ll+BUF)%BUF; ri=0; ri=0; rf=0; }
+                  ls=(w-ll+BUF)%BUF; ri=0; rf=0; }
                 const idx=(ls+(ri|0))%BUF;
                 oL[i]=ringL[idx]; oR[i]=ringR[idx];
                 rf+=self.p[1].v;
@@ -5260,47 +5512,53 @@ window.fxRack = (function(){
                 if(ri>=ll) ri=0;
               } else { started=false; oL[i]=0; oR[i]=0; }
             }
-          };
+          });
+          const wet=ctx.createGain(); wet.gain.value=0;
           sp.connect(wet);
           this._n={sp,wet};
         }
-        _ensureDryBus(DRY_LATENCY_S);
         this._lastSrc = src; this._lastDst = dst;
+        // NOT suspended when idle: the snap reads BACKWARDS from the write head,
+        // so the ring must already have been recording before the button press.
         src.connect(this._n.sp); this._n.wet.connect(dst);
       },
       on(){ if(!ctx||!_fxSrc())return; this._build(); this._active=true; this._resnap=true;
         if(this._offT){ clearTimeout(this._offT); this._offT=null; }
+        _postFx(this._n.sp,{p:this._params(),active:true,resnap:true});
         const t=ctx.currentTime, m=this.p[2].v;
         _ramp(this._n.wet.gain, 1.1*m, t, 0.005); _duck(_mixDry(m), t, 0.005); },
       update(){ if(this._n && this._active){ const t=ctx.currentTime, m=this.p[2].v;
+        _postFx(this._n.sp,{p:this._params()});
         _ramp(this._n.wet.gain, 1.1*m, t, 0.005); _duck(_mixDry(m), t, 0.005); } },
       off(){ if(!this._n||!ctx)return;
         const t=ctx.currentTime, dur=0.18;
         _xfade(this._n.wet.gain, 0, t, dur); _duckX(1, t, dur);
         if(this._offT) clearTimeout(this._offT);
-        this._offT=setTimeout(()=>{ this._active=false; this._offT=null; }, dur*1000+30); }
+        const self=this;
+        this._offT=setTimeout(()=>{ self._active=false; self._offT=null;
+          _postFx(self._n&&self._n.sp,{active:false}); }, dur*1000+30); }
     },
     { // 6 — Loop capture (synced by default — SIZE snaps to beat fractions)
       name:'LOOP', sync:true,
+      get dryLat(){ return _latFor(DRY_LATENCY_S); },
       p:[ {l:'SIZE',mn:0.05,mx:6,d:1,fmt:function(v){
               return this._fxRef && this._fxRef.synced ? _qBeatLabel(v) : v.toFixed(2)+'s'; }},
           {l:'FADE',mn:0.001,mx:0.5,d:0.02,fmt:v=>(v*1000).toFixed(0)+'ms'},
           MIX() ],
       synced:true, _n:null, _active:false,
+      _params(){ return {sizeSec: this.synced ? _qBeat(this.p[0].v) : this.p[0].v}; },
       _build(){
         const src = _fxSrc(), dst = _fxDst();
-        if(this._n){
-          if(this._lastSrc === src && this._lastDst === dst) return;
+        if(this._n && (this._lastSrc !== src || this._lastDst !== dst)){
           try { this._lastSrc.disconnect(this._n.sp); } catch(e){}
           try { this._n.wet.disconnect(this._lastDst); } catch(e){}
-        } else {
+        }
+        if(!this._n){
           const SR=ctx.sampleRate, BUF=Math.floor(SR*4.5);
           const ringL=new Float32Array(BUF), ringR=new Float32Array(BUF);
           let w=0; const self=this;
           let started=false, ls=0, ll=0, ri=0;
-          const sp=ctx.createScriptProcessor(256,2,2);
-          const wet=ctx.createGain(); wet.gain.value=0;
-          sp.onaudioprocess=e=>{
+          const sp=_makeFxNode('gur-loop',256,e=>{
             const iL=e.inputBuffer.getChannelData(0), iR=e.inputBuffer.getChannelData(1);
             const oL=e.outputBuffer.getChannelData(0), oR=e.outputBuffer.getChannelData(1);
             for(let i=0;i<iL.length;i++){
@@ -5316,25 +5574,30 @@ window.fxRack = (function(){
                 ri++; if(ri>=ll) ri=0;
               } else { started=false; oL[i]=0; oR[i]=0; }
             }
-          };
+          });
+          const wet=ctx.createGain(); wet.gain.value=0;
           sp.connect(wet);
           this._n={sp,wet};
         }
-        _ensureDryBus(DRY_LATENCY_S);
         this._lastSrc = src; this._lastDst = dst;
+        // NOT suspended when idle - the capture is of audio that already played.
         src.connect(this._n.sp); this._n.wet.connect(dst);
       },
       on(){ if(!ctx||!_fxSrc())return; this._build(); this._active=true; this._resnap=true;
         if(this._offT){ clearTimeout(this._offT); this._offT=null; }
+        _postFx(this._n.sp,{p:this._params(),active:true,resnap:true});
         const t=ctx.currentTime, fade=this.p[1].v, m=this.p[2].v;
         _ramp(this._n.wet.gain, 1*m, t, fade); _duck(_mixDry(m), t, fade); },
       update(){ if(this._n && this._active){ const t=ctx.currentTime, fade=this.p[1].v, m=this.p[2].v;
+        _postFx(this._n.sp,{p:this._params()});
         _ramp(this._n.wet.gain, 1*m, t, fade); _duck(_mixDry(m), t, fade); } },
       off(){ if(!this._n||!ctx)return;
         const t=ctx.currentTime, fade=this.p[1].v, dur=Math.max(0.05,fade*4);
         _xfade(this._n.wet.gain, 0, t, dur); _duckX(1, t, dur);
         if(this._offT) clearTimeout(this._offT);
-        this._offT=setTimeout(()=>{ this._active=false; this._offT=null; }, dur*1000+30); }
+        const self=this;
+        this._offT=setTimeout(()=>{ self._active=false; self._offT=null;
+          _postFx(self._n&&self._n.sp,{active:false}); }, dur*1000+30); }
     },
     { // 7 — Highpass sweep
       name:'HPSW',
@@ -5355,7 +5618,6 @@ window.fxRack = (function(){
           hp.connect(wet);
           this._n={hp,wet};
         }
-        _ensureDryBus(0);
         this._lastSrc = src; this._lastDst = dst;
         src.connect(this._n.hp); this._n.wet.connect(dst);
       },
@@ -5395,7 +5657,7 @@ window.fxRack = (function(){
       d=d||1; const old=cur; 
       if(held) FX[cur].off();
       cur=(cur+d+FX.length)%FX.length;
-      if(held && cur!==old){ if(ctx&&_fxSrc()) _ensureDryBus(); FX[cur].on(); }
+      if(held && cur!==old){ if(ctx&&_fxSrc()) _ensureDryBus(FX[cur].dryLat); FX[cur].on(); }
       return FX[cur];
     },
     setIdx:  i=>{
@@ -5403,7 +5665,7 @@ window.fxRack = (function(){
       const old=cur; 
       if(held) FX[cur].off();
       cur=i;
-      if(held && cur!==old){ if(ctx&&_fxSrc()) _ensureDryBus(); FX[cur].on(); }
+      if(held && cur!==old){ if(ctx&&_fxSrc()) _ensureDryBus(FX[cur].dryLat); FX[cur].on(); }
     },
     cycleCh: d=>{
       const oldIdx = fxChIdx;
@@ -5411,7 +5673,7 @@ window.fxRack = (function(){
       fxChIdx = (fxChIdx + (d||1) + 9) % 9;
       if(held && fxChIdx !== oldIdx) {
         _teardownDryBus();
-        _ensureDryBus();
+        _ensureDryBus(FX[cur].dryLat);
         FX[cur].on();
       } else if (!held && fxChIdx !== oldIdx) {
         _teardownDryBus();
@@ -5424,7 +5686,7 @@ window.fxRack = (function(){
       fxDeckScope=(fxDeckScope+(d||1)+3)%3;
       if(held && fxDeckScope!==old){
         _teardownDryBus();
-        _ensureDryBus();
+        _ensureDryBus(FX[cur].dryLat);
         FX[cur].on();
       }else if(!held && fxDeckScope!==old){
         _teardownDryBus();
@@ -5432,8 +5694,8 @@ window.fxRack = (function(){
       return fxDeckScope;
     },
     held:    ()=>held,
-    on:      ()=>{ held=true; if(ctx&&_fxSrc()) _ensureDryBus(); FX[cur].on(); },
-    off:     ()=>{ held=false; FX[cur].off(); },
+    on:      ()=>{ held=true; if(ctx&&_fxSrc()) _ensureDryBus(FX[cur].dryLat); FX[cur].on(); },
+    off:     ()=>{ held=false; FX[cur].off(); _scheduleDryTeardown(); },
     update:  ()=>{ if(held && FX[cur].update) FX[cur].update(); },
     toggleSync:()=>{ const fx=FX[cur]; if(fx.sync){ fx.synced=!fx.synced; if(held) fx.update?.(); } return FX[cur].synced; },
   };
