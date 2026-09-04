@@ -281,6 +281,8 @@ html,body{width:100vw;height:100vh;overflow:hidden;background:var(--bg);
   background:var(--b1);border:1px solid var(--b2);border-radius:2px;padding:2px 5px;min-width:44px;
   text-align:center;cursor:pointer;white-space:nowrap;line-height:1.3;}
 .drum-src-btn:hover{border-color:var(--accent-dim);background:var(--accent-soft);}
+.drum-hum{font-size:8px;min-width:0;padding:0 4px;line-height:1.4;color:var(--t3);}
+.drum-hum.on{color:var(--accent);border-color:var(--accent-dim);background:var(--accent-soft);}
 .drum-src-menu{position:fixed;z-index:980;background:var(--s1);border:1px solid var(--accent-dim);
   border-radius:4px;box-shadow:0 6px 24px rgba(0,0,0,.6);padding:3px;max-height:62vh;overflow-y:auto;min-width:92px;}
 .drum-src-grp{font-family:var(--fh);font-size:8px;letter-spacing:1.2px;color:var(--t3);padding:4px 7px 1px;}
@@ -1267,8 +1269,8 @@ const KSEC_SIZES={
   arp:[1,3,4,5],pad:[3,2,4,5],lead:[5,2,3,4,5]
 };
 const PD={
-  kick: [['VOL','kickAmp',0,1,.88],['PTCH','kickPitch',40,72,50],['SUB','kickSub',0,1,.5],['CLCK','kickClick',0,1,.72],['FREQ','kickEqF',40,400,100],['AMP','kickEqA',-1,1,0],['DEC','kickPunch',.1,.95,.55],['DRV','kickDrive',1,6,3.5],['VERB','kickReverb',0,1,.05]],
-  snare:[['VOL','snareAmp',0,1,.75],['BODY','snareBody',80,240,160],['TUNE','snareTune',-12,12,0],['FREQ','snrEqF',200,8000,1000],['AMP','snrEqA',-1,1,0],['DEC','snareDecay',.04,.5,.14],['DRV','snareDrive',1,5,2.2],['VERB','snareReverb',0,1,.3]],
+  kick: [['VOL','kickAmp',0,1,.88],['PTCH','kickPitch',40,72,50],['SUB','kickSub',0,1,.5],['CLCK','kickClick',0,1,.72],['FREQ','kickEqF',40,400,100],['AMP','kickEqA',-1,1,0],['DEC','kickPunch',.05,1.2,.55],['DRV','kickDrive',0,6,3.5],['VERB','kickReverb',0,1,.05]],
+  snare:[['VOL','snareAmp',0,1,.75],['BODY','snareBody',80,240,160],['TUNE','snareTune',-12,12,0],['FREQ','snrEqF',200,8000,1000],['AMP','snrEqA',-1,1,0],['DEC','snareDecay',.04,.5,.14],['DRV','snareDrive',0,5,2.2],['VERB','snareReverb',0,1,.3]],
   hats: [['VOL','hatsAmp',0,1,.42],['TONE','hatTone',3000,14000,8500],['SPC','hatSpec',0,1,.5],['FREQ','hatEqF',2000,16000,8000],['AMP','hatEqA',-1,1,0],['ATK','hatAtk',.001,.05,.003],['C.DC','hatDecC',.01,.18,.04],['O.DC','hatDecO',.08,.65,.28],['CRSH','hatCrush',1,8,1],['DLY','hatDly',0,1,0],['VERB','hatVerb',0,1,.45],['WID','hatWid',0,1,0],['PAN','hatPan',-1,1,0]],
   bass: [['VOL','bassAmp',0,1,.72],['FINE','bassFine',-50,50,0],['CUT','bassCut',60,5000,380],['RES','bassRes',0,1,.25],['ENV','bassEnv',0,4000,320],['ATK','bassAtk',.002,1,.005],['DEC','bassDec',.04,1.4,.28],['SUS','bassSus',0,1,.7],['REL','bassRel',.01,2,.25],['DRV','bassDrv',1,5,1.8],['VERB','bassVerb',0,1,.08],['CHO','bassCho',0,1,0]],
   chord:[['VOL','chordAmp',0,1,.45],['FREQ','chordFmFreq',0.1,20,2],['AMT','chordHarmAmt',0,1,0],['CUT','chordCut',100,8000,900],['RES','chordRes2',0,1,0],['ENV','chordEnv',0,4000,1200],['ATK','chordAtk',.005,1,.01],['DEC','chordDec',.4,8,2.2],['SUS','chordSus',0,1,.5],['REL','chordRel',.01,4,.5],['DLY','chordDly',0,1,0],['VERB','chordVerb',0,1,.15],['CHO','chordCho',0,1,.1],['WID','chordWid',0,1,0],['PAN','chordPan',-1,1,0]],
@@ -1490,6 +1492,769 @@ function ensureLeadWorklet(){
     });
   }catch(e){console.warn('lead worklet load error',e);}
 }
+// AudioWorklet that renders KICK / SNARE / HATS modes 1+ per sample - a port of
+// JUCE KickVoice / SnareVoice / HatsVoice (Synthesizers.h). Loaded from a data:
+// URL like the LEAD voice; see the glue below for routing and fallback rules.
+const DRUM_WORKLET_SRC = `
+// ── gur-drums AudioWorklet ───────────────────────────────────────────────────
+// Per-sample port of the JUCE drum voices (Synthesizers.h: KickVoice /
+// SnareVoice / HatsVoice) so every knob is live at trigger time in every mode.
+// One processor instance = one drum channel on one output bus (a pool of
+// MAX_VOICES voices, JUCE MAX_VOICES_PER_CHANNEL = 8). Outputs: [0] dry stereo,
+// [1] reverb send, [2] delay send (per-voice send amounts are applied here).
+//
+// Hard rules kept from the JUCE side: no allocation and no Math.random() in
+// process(); a trigger is queued by the port handler into a fixed ring and
+// fired at its scheduled sample offset (sample-accurate, not "now").
+// Circuit references are cited next to each machine branch.
+// NOTE: this source is embedded in a template literal - no backticks and no dollar-brace sequences.
+'use strict';
+const PI2 = Math.PI * 2;
+const MAX_VOICES = 8;
+const QLEN = 256;
+function clampf(v, a, b) { return v < a ? a : (v > b ? b : v); }
+function polyBLEP(t, dt) { if (t < dt) { t /= dt; return t + t - t * t - 1; } if (t > 1 - dt) { t = (t - 1) / dt; return t * t + t + t + 1; } return 0; }
+// Effects.h tanhDrive
+function tanhDrive(x, d) { d = d < 0.01 ? 0.01 : d; return Math.tanh(x * d) / Math.tanh(d); }
+function smooth01(t) { t = clampf(t, 0, 1); return t * t * (3 - 2 * t); }
+
+// Oscillator (Synthesizers.h): 1 = Square (polyBLEP), 3 = Sine. The sine is
+// a 4096-point linearly-interpolated table (max error ~1e-6) - Math.sin per
+// sample was the dominant cost of the FM cymbal modes (12 sines per voice).
+const SINE_N = 4096, SINE_T = new Float32Array(SINE_N + 1);
+for (let i = 0; i <= SINE_N; i++) SINE_T[i] = Math.sin(PI2 * i / SINE_N);
+class Osc {
+  constructor(sr) { this.sr = sr; this.ph = 0; this.dt = 0.01; this.wave = 3; }
+  setFrequency(hz) { if (hz < 1) hz = 1; this.dt = hz / this.sr; }
+  setWave(w) { this.wave = w; }
+  reset() { this.ph = 0; }
+  setPhase(p) { this.ph = p; }
+  next() {
+    const p = this.ph, dt = this.dt; let out;
+    if (this.wave === 3) { const x = p * SINE_N, i = x | 0, fr = x - i; out = SINE_T[i] + (SINE_T[i + 1] - SINE_T[i]) * fr; }
+    else { out = p < 0.5 ? 1 : -1; out += polyBLEP(p, dt); let s = p + 0.5; if (s >= 1) s -= 1; out -= polyBLEP(s, dt); }
+    let np = p + dt; if (np >= 1) np -= 1; this.ph = np;
+    return out;
+  }
+}
+// NoiseGenerator: deterministic, re-seedable per trigger (HUMANIZE off =
+// bit-identical hits). xorshift32 instead of mt19937 - same determinism
+// contract, not the same sequence as JUCE.
+const SEED_MAIN = 42, SEED_SIDE = 20250802;
+class Noise {
+  constructor(seed) { this.s = (seed >>> 0) || 1; }
+  reset(seed) { this.s = (seed >>> 0) || 1; }
+  next() { let x = this.s; x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; this.s = x; return x / 2147483648 - 1; }
+}
+// ADEnvelope (AD path only): attack ramps from the CURRENT level, exponential
+// decay to 1e-4, then a 5 ms smooth release captured from lastOut - the
+// anti-click contract (MEMORY: project_env_click_rootcause).
+class ADEnv {
+  constructor(sr) { this.sr = sr; this.atk = 1; this.dec = 4410; this.rel = 1; this.relPos = 0; this.peak = 1; this.relStart = 0; this.atkStart = 0; this.last = 0; this.pos = 0; this.active = false; this.releasing = false; this.decMul = 1; this.dv = 0; }
+  trigger(a, d, peak) {
+    this.atk = Math.max(1, (a * this.sr) | 0); this.dec = Math.max(1, (d * this.sr) | 0); this.rel = Math.max(1, (0.005 * this.sr) | 0);
+    // peak * 0.0001^(t) as a running product (one multiply/sample, no pow)
+    this.decMul = Math.exp(Math.log(0.0001) / this.dec); this.dv = peak;
+    this.relPos = 0; this.peak = peak; this.atkStart = this.last; this.releasing = false; this.pos = 0; this.active = true;
+  }
+  requestRelease() { if (!this.active || this.releasing) return; this.relStart = this.last > 0 ? this.last : 0; this.relPos = 0; this.releasing = true; }
+  total() { return this.atk + this.dec + this.rel; }
+  next() {
+    if (!this.active) return 0;
+    if (!this.releasing && this.pos >= this.atk + this.dec) this.releasing = true;
+    if (this.releasing) {
+      if (this.relPos === 0) this.relStart = this.last > 0 ? this.last : 0;
+      if (this.relPos >= this.rel) { this.active = false; this.last = 0; return 0; }
+      const out = this.relStart * (1 - smooth01(this.relPos / this.rel));
+      this.relPos++; this.pos++; this.last = out; return out;
+    }
+    let out;
+    if (this.pos < this.atk) { const a = this.pos / this.atk; const c = 1 - (1 - a) * (1 - a); out = this.atkStart + (this.peak - this.atkStart) * c; }
+    else { out = this.dv; this.dv *= this.decMul; }
+    this.pos++; this.last = out; return out;
+  }
+}
+// BiquadFilter (Effects.h, RBJ cookbook). Types: 0 LP 1 HP 2 BP 3 LS 4 HS 5 PK 6 AP.
+class Biquad {
+  constructor(sr) { this.sr = sr; this.b0 = 1; this.b1 = 0; this.b2 = 0; this.a1 = 0; this.a2 = 0; this.z1 = 0; this.z2 = 0; this.y1 = 0; this.y2 = 0; }
+  set(type, freq, Q, gainDB) {
+    gainDB = gainDB || 0;
+    const w0 = PI2 * clampf(freq, 20, Math.min(20000, this.sr * 0.49)) / this.sr;
+    const cosW = Math.cos(w0), sinW = Math.sin(w0), alpha = sinW / (2 * Math.max(0.01, Q)), A = Math.pow(10, gainDB / 40);
+    let b0, b1, b2, a0, a1, a2;
+    switch (type) {
+      case 0: b0 = (1 - cosW) / 2; b1 = 1 - cosW; b2 = b0; a0 = 1 + alpha; a1 = -2 * cosW; a2 = 1 - alpha; break;
+      case 1: b0 = (1 + cosW) / 2; b1 = -(1 + cosW); b2 = b0; a0 = 1 + alpha; a1 = -2 * cosW; a2 = 1 - alpha; break;
+      case 2: b0 = alpha; b1 = 0; b2 = -alpha; a0 = 1 + alpha; a1 = -2 * cosW; a2 = 1 - alpha; break;
+      case 3: { const sq = 2 * Math.sqrt(A) * alpha; b0 = A * ((A + 1) - (A - 1) * cosW + sq); b1 = 2 * A * ((A - 1) - (A + 1) * cosW); b2 = A * ((A + 1) - (A - 1) * cosW - sq); a0 = (A + 1) + (A - 1) * cosW + sq; a1 = -2 * ((A - 1) + (A + 1) * cosW); a2 = (A + 1) + (A - 1) * cosW - sq; break; }
+      case 4: { const sq = 2 * Math.sqrt(A) * alpha; b0 = A * ((A + 1) + (A - 1) * cosW + sq); b1 = -2 * A * ((A - 1) + (A + 1) * cosW); b2 = A * ((A + 1) + (A - 1) * cosW - sq); a0 = (A + 1) - (A - 1) * cosW + sq; a1 = 2 * ((A - 1) - (A + 1) * cosW); a2 = (A + 1) - (A - 1) * cosW - sq; break; }
+      case 5: b0 = 1 + alpha * A; b1 = -2 * cosW; b2 = 1 - alpha * A; a0 = 1 + alpha / A; a1 = -2 * cosW; a2 = 1 - alpha / A; break;
+      default: b0 = 1 - alpha; b1 = -2 * cosW; b2 = 1 + alpha; a0 = 1 + alpha; a1 = -2 * cosW; a2 = 1 - alpha; break;
+    }
+    const inv = 1 / a0; this.b0 = b0 * inv; this.b1 = b1 * inv; this.b2 = b2 * inv; this.a1 = a1 * inv; this.a2 = a2 * inv;
+  }
+  process(x) { const y = this.b0 * x + this.b1 * this.z1 + this.b2 * this.z2 - this.a1 * this.y1 - this.a2 * this.y2; this.z2 = this.z1; this.z1 = x; this.y2 = this.y1; this.y1 = y; return y; }
+  reset() { this.z1 = this.z2 = this.y1 = this.y2 = 0; }
+}
+// DrumSamplePlayback (the HM_909 ROM route): linear-interp playback with
+// 3 ms fade-in, 25 ms smooth fade-out, optional filter + drive.
+class Sampler {
+  constructor(sr) { this.sr = sr; this.data = null; this.srcRate = 44100; this.filt = new Biquad(sr); this.pos = 0; this.rate = 1; this.amp = 1; this.drive = 1; this.idx = 0; this.dur = 1; this.fadeIn = 1; this.fadeOut = 1; this.active = false; this.filtOn = false; }
+  trigger(data, srcRate, amp, semis, decaySec, filtType, filtHz, filtQ, drive) {
+    this.data = data; this.srcRate = srcRate;
+    if (!data || data.length <= 1) { this.active = false; return; }
+    this.rate = clampf((srcRate / this.sr) * Math.pow(2, semis / 12), 0.125, 8);
+    this.pos = 0; this.amp = amp; this.drive = drive;
+    const maxByFile = Math.max(1, (data.length / this.rate) | 0);
+    this.dur = clampf((clampf(decaySec, 0.01, 4) * this.sr) | 0, 1, maxByFile);
+    this.fadeIn = clampf((0.003 * this.sr) | 0, 1, Math.max(1, (this.dur / 3) | 0));
+    this.fadeOut = clampf((0.025 * this.sr) | 0, 1, Math.max(1, (this.dur / 2) | 0));
+    this.filt.reset(); this.filtOn = filtHz > 0;
+    if (this.filtOn) this.filt.set(filtType, clampf(filtHz, 20, 18000), 0.1 + clampf(filtQ, 0, 12));
+    this.idx = 0; this.active = true;
+  }
+  next() {
+    if (!this.active) return 0;
+    const d = this.data, last = d.length - 1;
+    if (this.idx >= this.dur || this.pos >= last) { this.active = false; return 0; }
+    const i0 = this.pos | 0, i1 = i0 + 1 > last ? last : i0 + 1, fr = this.pos - i0;
+    let s = d[i0] * (1 - fr) + d[i1] * fr;
+    if (this.drive > 1.001) s = tanhDrive(s, this.drive);
+    if (this.filtOn) s = this.filt.process(s);
+    let env = 1;
+    if (this.idx < this.fadeIn) env = this.idx / this.fadeIn;
+    else if (this.idx >= this.dur - this.fadeOut) env = smooth01((this.dur - this.idx - 1) / this.fadeOut);
+    this.pos += this.rate; this.idx++;
+    return s * env * this.amp;
+  }
+}
+// Shared voice helpers: choke fade (CH chokes OH; also used by STOP) and the
+// GUR accent model. Accent on the real machines is a hotter trigger pulse:
+// TR-808 BD service notes - accent halves the bridged-T time constant and
+// rings at 2x for a half cycle (Werner, "Physically-Informed ... TR-808 Bass
+// Drum", DAFx-14); Tiptop BD909/SD909 manuals - the accent pulse "hits the
+// envelope circuit harder ... louder and slightly more attack", and on the 909
+// snare it shifts the noise-vs-oscillator balance. JUCE only uses accent for
+// the sampler accent-sample and hats OPEN; this is the web build's addition.
+const ACC_GAIN = 1.25;
+
+// ── KICK ─────────────────────────────────────────────────────────────────────
+class KickVoice {
+  constructor(sr) {
+    this.sr = sr; this.body = new Osc(sr); this.sub = new Osc(sr); this.fmMod = new Osc(sr); this.noise = new Noise(SEED_MAIN);
+    this.bodyEnv = new ADEnv(sr); this.subEnv = new ADEnv(sr); this.clickEnv = new ADEnv(sr); this.fmIdxEnv = new ADEnv(sr); this.rumbleEnv = new ADEnv(sr);
+    this.eqLow = new Biquad(sr); this.rumbleLP = new Biquad(sr); this.clickLP = new Biquad(sr);
+    this.alive = false; this.n = 0; this.total = 0; this.finalFade = 1; this.outL = 0; this.outR = 0; this.rvb = 0; this.dly = 0; this.vel = 1;
+    this.pitchStart = 200; this.pitchMid = 50; this.pitchEnd = 50; this.g1 = 1; this.g2 = 0; this.fmRatio = 0; this.rumbleGain = 0; this.clipAmt = 0; this.drive = 0; this.amp = 1; this.clickFilt = false;
+    this.quant = 0; this.decStep = 0; this.decPh = 0; this.hold = 0; this.hold2 = 0; this.hold3 = 0; this.chokeMul = 1; this.chokeStep = 0;
+  }
+  chokeNow(sec) { if (this.alive && this.chokeStep <= 0) this.chokeStep = 1 / Math.max(1, sec * this.sr); }
+  trigger(p, deg, acc, cut, vel) {
+    const sr = this.sr, mode = p.m | 0;
+    if (!p.hum) this.noise.reset(SEED_MAIN);
+    this.vel = vel; this.chokeMul = 1; this.chokeStep = 0;
+    const pitchFactor = Math.pow(2, deg / 12), cutN = clampf(cut, 0, 127) / 127;
+    // CUT lane -> DECAY (JUCE MOD_DEFAULT for KICK)
+    const decayEff = clampf(p.decay + cutN * (1.2 - p.decay), 0.05, 1.2);
+    const subEff = p.sub, driveEff = p.drive;
+    const pf = Math.pow(2, (p.pitch - 50) / 12);
+    let sf = Math.max(20, 440 * Math.pow(2, (p.pitch - 69) / 12));
+    let ef = Math.max(20, 440 * Math.pow(2, ((p.pitch - 25) - 69) / 12));
+    let dur = decayEff;
+    let bodyAtk = 0.005, bodyPeak = 1.0, clickAmt = 0.47, clickDec = 0.012, clickLpHz = 0, subFreq = 0, subPeak = subEff * 1.2;
+    let glide1 = 0.07, glide2 = 0, midHz = 0, driveBake = 0, subDecMul = 1.5;
+    this.fmRatio = 0; this.rumbleGain = 0; this.clipAmt = 0; this.quant = 0; this.decStep = 0;
+    switch (mode) {
+      case 1: // KM_808
+        // TR-808 BD: bridged-T resonator (service manual 56 Hz, real units
+        // measured ~48 Hz - Werner et al. DAFx-14 "TR-808 Bass Drum"; JUCE
+        // uses 48). The EG shifts the resonator UP for only the first few ms
+        // (Werner: ~4 ms at ~2.8x, then a retrigger pulse at the inherent
+        // frequency) - a thump, not a sweep: 6 ms here vs 18 ms in JUCE.
+        // No noise click; the 1 ms trigger pulse itself leaks through the
+        // TONE low-pass, modelled as a 1 ms low-passed burst.
+        ef = 48 * pf; sf = ef * 2.6; glide1 = 0.006; bodyAtk = 0.004;
+        clickAmt = 0.05; clickDec = 0.001; clickLpHz = 1200;
+        dur = Math.max(0.25, decayEff * 1.6);
+        subFreq = Math.max(27, ef * 0.5); subPeak = subEff; subDecMul = 1.2; driveBake = 0.7;
+        if (acc) { sf = ef * 2.8; glide1 = 0.008; bodyPeak = 1.3; driveBake += 0.3; }
+        break;
+      case 2: // KM_909 (JUCE branch: two-stage drop, 4 ms LP'd beater knock,
+              // body peak > 1 into the shaper; Tiptop BD909: accent = hotter
+              // pulse -> louder + more attack)
+        ef = 52 * pf; midHz = ef * 1.32; sf = ef * 3.9; glide1 = 0.009; glide2 = 0.056;
+        bodyAtk = 0.0012; bodyPeak = 1.12; clickAmt = 1.05; clickDec = 0.004; clickLpHz = 3300;
+        dur = Math.max(0.10, decayEff * 0.8); subFreq = Math.max(27, ef * 0.5); subPeak = subEff * 0.8; subDecMul = 1.1; driveBake = 1.6;
+        if (acc) { bodyPeak = 1.3; clickAmt *= 1.5; bodyAtk = 0.0008; driveBake += 0.3; }
+        break;
+      case 12: // KM_707: 8-bit linear PCM at 25 kHz (HN61256 ROMs; Roland
+               // TR-707 mod history / HKA ROM notes) - the quantisation and
+               // the 25 kHz zero-order hold are part of the sound.
+        ef = 80 * pf; sf = ef * 2.0; glide1 = 0.014; bodyAtk = 0.002; clickAmt = 0.55; clickDec = 0.006;
+        dur = Math.max(0.06, decayEff * 0.45); subFreq = Math.max(27, ef * 0.5); subPeak = subEff * 0.6; driveBake = 0.4;
+        this.quant = 128; this.decStep = sr / 25000;
+        if (acc) { bodyPeak = 1.2; clickAmt *= 1.5; }
+        break;
+      case 3: sf = 58 * pf; ef = 43 * pf; clickAmt = 0.30; if (acc) { bodyPeak = 1.2; clickAmt *= 1.5; } break; // KM_DEEP
+      case 4: sf = 175 * pf; ef = 43 * pf; bodyAtk = 0.003; bodyPeak = 1.35; clickAmt = 0.62; clickDec = 0.018; subPeak = subEff * 0.9; driveBake = 1.0; if (acc) { bodyPeak = 1.55; clickAmt *= 1.5; } break; // KM_HARD
+      case 7: ef = 48 * pf; sf = ef * 1.7; glide1 = 0.026; clickAmt = 0.18; this.fmRatio = 3.6; subFreq = Math.max(27, ef * 0.5); subPeak = subEff * 0.9; driveBake = 0.5; if (acc) { bodyPeak = 1.2; clickAmt *= 1.5; } break; // KM_FM
+      case 8: ef = 53 * pf; sf = ef * 5.6; glide1 = 0.040; bodyAtk = 0.0015; clickAmt = 0.65; clickDec = 0.008; dur = Math.max(0.07, decayEff * 0.6); subPeak = subEff * 0.5; driveBake = 1.0; if (acc) { bodyPeak = 1.2; clickAmt *= 1.5; } break; // KM_PSY
+      case 9: ef = 49 * pf; sf = ef * 2.4; glide1 = 0.020; bodyAtk = 0.004; clickAmt = 0.15; subFreq = Math.max(27, ef * 0.5); subPeak = subEff * 0.5; this.rumbleGain = subEff * 1.1; driveBake = 0.9; if (acc) { bodyPeak = 1.2; clickAmt *= 1.5; } break; // KM_RMBL
+      case 10: ef = 60 * pf; sf = ef * 1.5; glide1 = 0.010; bodyAtk = 0.001; clickAmt = 0.95; clickDec = 0.008; dur = clampf(decayEff * 0.22, 0.04, 0.30); subPeak = subEff * 0.3; subDecMul = 0.5; if (acc) { bodyPeak = 1.2; clickAmt *= 1.5; } break; // KM_TICK
+      case 11: ef = 56 * pf; midHz = ef * 1.5; sf = ef * 4.5; glide1 = 0.007; glide2 = 0.040; bodyAtk = 0.0012; clickAmt = 0.62; dur = Math.max(0.09, decayEff * 0.75); subPeak = subEff * 0.5; driveBake = 3.5; this.clipAmt = 2.5; if (acc) { bodyPeak = 1.2; clickAmt *= 1.5; } break; // KM_GABR
+      default: break; // KM_WAVE legacy mapping (not reached: mode 0 stays on the node graph)
+    }
+    sf = Math.max(20, sf * pitchFactor); ef = Math.max(20, ef * pitchFactor); if (midHz > 0) midHz = Math.max(20, midHz * pitchFactor);
+    this.body.setWave(3); this.body.setFrequency(sf); this.body.reset();
+    this.pitchStart = sf; this.pitchMid = midHz > 0 ? midHz : ef; this.pitchEnd = ef;
+    this.g1 = Math.max(1, (glide1 * sr) | 0); this.g2 = glide2 > 0 ? Math.max(1, (glide2 * sr) | 0) : 0;
+    this.sub.setWave(3); this.sub.setFrequency(Math.max(20, subFreq > 0 ? subFreq * pitchFactor : sf * 0.35)); this.sub.reset();
+    if (this.fmRatio > 0) { this.fmMod.setWave(3); this.fmMod.setFrequency(Math.max(20, ef * this.fmRatio)); this.fmMod.reset(); this.fmIdxEnv.trigger(0.0005, 0.05, 2.2); }
+    if (this.rumbleGain > 0) { this.rumbleLP.reset(); this.rumbleLP.set(0, 130, 0.9); this.rumbleEnv.trigger(0.025, Math.max(0.4, dur * 2.4), 1.0); }
+    this.bodyEnv.trigger(bodyAtk, dur, bodyPeak);
+    this.subEnv.trigger(0.005, dur * subDecMul, subPeak);
+    // SynthEd CLICK/TONE: additive transient (JUCE kickClick, kickClickTone 3000 Hz default)
+    if (p.click > 0.001) { clickAmt += p.click * 1.2; clickLpHz = clampf(3000, 500, 12000); if (clickDec < 0.012) clickDec = 0.012; }
+    this.clickEnv.trigger(0.0007, clickDec, Math.max(0.0001, clickAmt));
+    this.clickFilt = clickLpHz > 0;
+    if (this.clickFilt) { this.clickLP.reset(); this.clickLP.set(0, clickLpHz, 0.707); }
+    this.drive = driveEff + driveBake; this.amp = p.amp * (acc ? ACC_GAIN : 1);
+    this.rvb = p.rvb; this.dly = 0;
+    this.eqLow.reset(); this.eqLow.set(3, Math.max(40, p.eqF), 0.707, p.eqA * 18);
+    this.total = Math.max(this.bodyEnv.total(), this.subEnv.total(), this.rumbleGain > 0 ? this.rumbleEnv.total() : 0) + ((0.05 * sr) | 0);
+    this.finalFade = Math.max(1, (0.06 * sr) | 0);
+    this.decPh = this.decStep; this.hold = 0; this.hold2 = 0; this.hold3 = 0;
+    this.n = 0; this.alive = true;
+  }
+  render() {
+    if (!this.alive) { this.outL = this.outR = 0; return; }
+    const n = this.n; let f;
+    if (n < this.g1) f = this.pitchStart * Math.pow(this.pitchMid / this.pitchStart, n / this.g1);
+    else if (this.g2 > 0 && n < this.g1 + this.g2) f = this.pitchMid * Math.pow(this.pitchEnd / this.pitchMid, (n - this.g1) / this.g2);
+    else f = this.pitchEnd;
+    if (this.fmRatio > 0) f *= 1 + this.fmIdxEnv.next() * this.fmMod.next();
+    this.body.setFrequency(f < 8 ? 8 : f);
+    let bodyRaw = this.body.next(), subRaw = this.sub.next(), click = this.noise.next();
+    if (this.quant > 0) {
+      // 707: the ROM holds NON-decaying 8-bit PCM at 25 kHz and the decay is
+      // applied in the analog VCA after the DAC (Roland TR-707 mod history),
+      // so quantise + zero-order-hold the raw sources, then envelope.
+      this.decPh += 1;
+      if (this.decPh >= this.decStep) { this.decPh -= this.decStep; const q = this.quant; this.hold = Math.round(bodyRaw * q) / q; this.hold2 = Math.round(subRaw * q) / q; this.hold3 = Math.round(click * q) / q; }
+      bodyRaw = this.hold; subRaw = this.hold2; click = this.hold3;
+    }
+    const body = bodyRaw * this.bodyEnv.next();
+    const sub = subRaw * this.subEnv.next();
+    if (this.clickFilt) click = this.clickLP.process(click);
+    click *= this.clickEnv.next();
+    let mix = body + sub + click;
+    if (this.rumbleGain > 0) mix += this.rumbleLP.process(this.noise.next()) * this.rumbleEnv.next() * this.rumbleGain;
+    mix = tanhDrive(mix, this.drive);
+    if (this.clipAmt > 1) mix = clampf(mix * this.clipAmt, -1, 1) / this.clipAmt;
+    mix = this.eqLow.process(mix);
+    mix *= this.amp;
+    const rem = this.total - n - 1;
+    if (rem < this.finalFade) mix *= smooth01(rem / this.finalFade);
+    if (this.chokeStep > 0) { this.chokeMul -= this.chokeStep; if (this.chokeMul <= 0) { this.chokeMul = 0; this.alive = false; } mix *= this.chokeMul; }
+    mix *= this.vel;
+    this.n = n + 1; if (this.n >= this.total) this.alive = false;
+    this.outL = this.outR = mix;
+  }
+}
+
+// ── SNARE ────────────────────────────────────────────────────────────────────
+class SnareVoice {
+  constructor(sr) {
+    this.sr = sr; this.body = new Osc(sr); this.body2 = new Osc(sr); this.noise = new Noise(SEED_MAIN);
+    this.bodyEnv = new ADEnv(sr); this.bodyEnv2 = new ADEnv(sr); this.noiseEnv = new ADEnv(sr); this.snapEnv = new ADEnv(sr); this.fmEnv = new ADEnv(sr);
+    this.noiseBP = new Biquad(sr); this.snapHP = new Biquad(sr); this.eqMid = new Biquad(sr);
+    this.alive = false; this.n = 0; this.total = 0; this.outL = 0; this.outR = 0; this.rvb = 0; this.dly = 0; this.vel = 1;
+    this.pitchStart = 160; this.pitchEnd = 100; this.g1 = 1; this.drive = 0; this.amp = 1; this.fmAmt = 0; this.gate = 0; this.clap = false;
+    this.clapOff = [0, 0, 0, 0]; this.clapAtk = 1; this.clapDec = 1; this.clapK = 0;
+    this.quant = 0; this.decStep = 0; this.decPh = 0; this.hold = 0; this.hold2 = 0; this.hold3 = 0; this.chokeMul = 1; this.chokeStep = 0;
+  }
+  chokeNow(sec) { if (this.alive && this.chokeStep <= 0) this.chokeStep = 1 / Math.max(1, sec * this.sr); }
+  trigger(p, deg, acc, cut, vel) {
+    const sr = this.sr, mode = p.m | 0;
+    if (!p.hum) this.noise.reset(SEED_MAIN);
+    this.vel = vel; this.chokeMul = 1; this.chokeStep = 0;
+    const pitchFactor = Math.pow(2, deg / 12), cutN = clampf(cut, 0, 127) / 127;
+    const driveEff = p.drive;
+    const snapAmt = 0.5; // JUCE: SNAP knob retired, fixed 0.5
+    const tune = Math.pow(2, p.tune / 12) * pitchFactor;
+    const bf = clampf(p.body / 160, 0.4, 2.0);
+    let snBody = Math.max(20, p.body * tune);
+    const decayEff = clampf(p.decay + cutN * (0.5 - p.decay), 0.04, 0.5); // CUT lane -> DECAY (JUCE default)
+    const d = Math.max(0.04, decayEff);
+    let bodyPeak = 0.8, body2Freq = snBody * 1.84, body2Peak = 0, body2Decay = d * 0.7;
+    let noisePeak = 0.35 + snapAmt * 0.55, noiseFreq = Math.max(800, snBody * 6), noiseQ = 1.0;
+    let snapFreq = 7800, snapPeak = snapAmt * 0.2, snapDec = 0.020, bodyDecay = d, noiseDecay = d * 0.8;
+    let bodyAttack = 0.004, noiseAttack = 0.003, pitchSeconds = 0.025, pitchEndMul = 0.68, driveMul = 1.0, driveBake = 0, gateSec = 0;
+    this.clap = false; this.fmAmt = 0; this.quant = 0; this.decStep = 0;
+    let clapOffSec0 = 0, clapOffSec1 = 0.012, clapOffSec2 = 0.025, clapOffSec3 = 0.040;
+    switch (mode) {
+      case 1: // SM_808: two bridged-T resonators + noise. Werner's TR-808 SD
+              // ChucK model: 173.3 / 336.0 Hz with the later-revision caps
+              // (249.6 / 499.0 Hz with the original values; service manual
+              // "typical" 238 / 476). JUCE's 178 / 334 is the later revision.
+              // SNAPPY on the 808 = how much trigger reaches the noise EG.
+        snBody = 178 * bf * tune; body2Freq = 334 * bf * tune; pitchEndMul = 0.82; pitchSeconds = 0.018;
+        bodyDecay = Math.max(0.11, d * 1.05); body2Decay = Math.max(0.07, d * 0.72); noiseDecay = Math.max(0.13, d * 1.22);
+        bodyPeak = 0.72; body2Peak = 0.38; noisePeak = 0.30 + snapAmt * 0.28; noiseFreq = 5200; noiseQ = 0.75; snapFreq = 9000; snapPeak = snapAmt * 0.10; snapDec = 0.018;
+        break;
+      case 2: // SM_909: two triggered oscillators + binary noise; TONE = noise
+              // length, SNAPPY = noise gain, accent shifts noise/osc balance
+              // (Tiptop SD909 manual). JUCE tuning ~185 / 330 Hz.
+        snBody = 185 * bf * tune; body2Freq = 330 * bf * tune; pitchEndMul = 0.78; pitchSeconds = 0.010;
+        bodyDecay = Math.max(0.050, d * 0.55); body2Decay = Math.max(0.040, d * 0.42); noiseDecay = Math.max(0.080, d * 0.70);
+        bodyPeak = 0.62; body2Peak = 0.32; noisePeak = 0.72 + snapAmt * 0.45; noiseFreq = 3400; noiseQ = 0.45; snapFreq = 7600; snapPeak = 0.50 + snapAmt * 0.30; snapDec = 0.012; driveMul = 1.15;
+        break;
+      case 5: // SM_606
+        snBody = 235 * bf * tune; body2Freq = 400 * bf * tune; pitchEndMul = 0.85; pitchSeconds = 0.010;
+        bodyDecay = Math.max(0.040, d * 0.50); body2Decay = Math.max(0.030, d * 0.40); noiseDecay = Math.max(0.060, d * 0.75);
+        bodyPeak = 0.50; body2Peak = 0.28; noisePeak = 0.55 + snapAmt * 0.40; noiseFreq = 4600; noiseQ = 0.80; snapFreq = 8800; snapPeak = snapAmt * 0.30; snapDec = 0.012;
+        break;
+      case 6: // SM_707: 8-bit / 25 kHz PCM (see KM_707)
+        snBody = 285 * bf * tune; body2Freq = 460 * bf * tune; pitchEndMul = 0.88; pitchSeconds = 0.008;
+        bodyDecay = Math.max(0.050, d * 0.45); body2Decay = Math.max(0.035, d * 0.35); noiseDecay = Math.max(0.070, d * 0.60);
+        bodyPeak = 0.62; body2Peak = 0.15; noisePeak = 0.60 + snapAmt * 0.25; noiseFreq = 1900; noiseQ = 1.30; snapFreq = 6800; snapPeak = snapAmt * 0.25; snapDec = 0.010; driveBake = 0.3;
+        this.quant = 128; this.decStep = sr / 25000;
+        break;
+      case 7: // SM_RIM
+        snBody = 455 * bf * tune; body2Freq = 1750 * bf * tune; pitchEndMul = 1.0; pitchSeconds = 0.001;
+        bodyDecay = Math.max(0.020, d * 0.22); body2Decay = Math.max(0.014, d * 0.16); noiseDecay = 0.030;
+        bodyPeak = 0.90; body2Peak = 0.55; noisePeak = 0.07; noiseFreq = 3200; noiseQ = 1.20; snapFreq = 6000; snapPeak = snapAmt * 0.45; snapDec = 0.006; bodyAttack = 0.0008; driveBake = 0.8;
+        break;
+      case 8: // SM_FM
+        snBody = 180 * bf * tune; body2Peak = 0; pitchEndMul = 0.85; pitchSeconds = 0.012;
+        bodyDecay = Math.max(0.060, d * 0.80); bodyPeak = 0.80; noiseDecay = Math.max(0.070, d * 0.90);
+        noisePeak = 0.50 + snapAmt * 0.30; noiseFreq = 3400; noiseQ = 0.80; snapFreq = 8000; snapPeak = snapAmt * 0.30; this.fmAmt = 1.4; driveBake = 0.6;
+        break;
+      case 9: // SM_DNB
+        snBody = 240 * bf * tune; body2Freq = 480 * bf * tune; pitchEndMul = 0.72; pitchSeconds = 0.006;
+        bodyDecay = Math.max(0.040, d * 0.35); body2Decay = Math.max(0.030, d * 0.28); noiseDecay = Math.max(0.090, d * 1.10);
+        bodyPeak = 0.75; body2Peak = 0.25; noisePeak = 0.85; noiseFreq = 5200; noiseQ = 0.50; snapFreq = 9500; snapPeak = 0.55; snapDec = 0.016; bodyAttack = 0.001; driveBake = 0.8;
+        break;
+      case 10: // SM_GATE
+        snBody = 190 * bf * tune; pitchEndMul = 0.80; bodyDecay = Math.max(0.080, d * 0.80); bodyPeak = 0.60;
+        noiseDecay = d * 1.3 + 0.25; noisePeak = 0.95; noiseFreq = 3300; noiseQ = 0.42; snapFreq = 7000; snapPeak = snapAmt * 0.30; gateSec = Math.max(0.12, d * 1.5); driveBake = 0.4;
+        break;
+      case 3: // SM_CLAP
+        this.clap = true; bodyPeak = 0; noisePeak = 0.50 + snapAmt * 0.35; noiseFreq = Math.max(700, 1200 * bf * tune); noiseQ = 0.7;
+        snapFreq = 5000; snapPeak = 0.12 + snapAmt * 0.20; noiseDecay = Math.max(0.07, d * 0.75); bodyDecay = noiseDecay; bodyAttack = 0.002; noiseAttack = 0.002; driveMul = 0.75;
+        break;
+      case 11: // SM_CLP2
+        this.clap = true; bodyPeak = 0; noisePeak = 0.60 + snapAmt * 0.30; noiseFreq = Math.max(600, 950 * bf * tune); noiseQ = 1.30;
+        snapFreq = 6500; snapPeak = 0.20 + snapAmt * 0.25; noiseDecay = Math.max(0.18, d * 1.8); bodyDecay = noiseDecay; bodyAttack = 0.002; noiseAttack = 0.002;
+        clapOffSec0 = 0; clapOffSec1 = 0.008; clapOffSec2 = 0.016; clapOffSec3 = 0.024; driveMul = 0.85;
+        break;
+      default: break;
+    }
+    if (acc) { noisePeak *= 1.25; snapPeak *= 1.5; bodyPeak *= 1.15; }
+    this.body.setWave(3); this.body.setFrequency(snBody); this.body.reset();
+    this.body2.setWave(3); this.body2.setFrequency(Math.max(20, body2Freq)); this.body2.reset();
+    this.pitchStart = snBody; this.pitchEnd = Math.max(20, snBody * pitchEndMul); this.g1 = Math.max(1, (pitchSeconds * sr) | 0);
+    this.bodyEnv.trigger(bodyAttack, bodyDecay, bodyPeak); this.bodyEnv2.trigger(bodyAttack, body2Decay, body2Peak); this.noiseEnv.trigger(noiseAttack, noiseDecay, noisePeak);
+    this.noiseBP.reset(); this.noiseBP.set(2, noiseFreq, noiseQ);
+    this.snapHP.reset(); this.snapHP.set(1, snapFreq, 0.8);
+    this.snapEnv.trigger(0.0006, snapDec, snapPeak);
+    if (this.fmAmt > 0) this.fmEnv.trigger(0.0005, 0.06, 1.0);
+    this.drive = driveEff * driveMul + driveBake; this.amp = p.amp * (acc ? ACC_GAIN : 1);
+    this.rvb = p.rvb; this.dly = 0;
+    this.eqMid.reset(); this.eqMid.set(5, Math.max(200, p.eqF), 1.0, p.eqA * 18);
+    this.clapAtk = Math.max(1, (0.002 * sr) | 0); this.clapDec = Math.max(1, (noiseDecay * sr) | 0); this.clapK = Math.log(0.0001) / this.clapDec;
+    this.clapOff[0] = (clapOffSec0 * sr) | 0; this.clapOff[1] = (clapOffSec1 * sr) | 0; this.clapOff[2] = (clapOffSec2 * sr) | 0; this.clapOff[3] = (clapOffSec3 * sr) | 0;
+    this.gate = gateSec > 0 ? Math.max(1, (gateSec * sr) | 0) : 0;
+    this.total = this.clap ? this.clapOff[3] + this.clapDec + ((0.03 * sr) | 0) : Math.max(this.bodyEnv.total(), this.noiseEnv.total()) + ((0.05 * sr) | 0);
+    if (this.gate > 0) this.total = Math.min(this.total, this.gate + ((0.004 * sr) | 0));
+    this.decPh = this.decStep; this.hold = 0; this.hold2 = 0; this.hold3 = 0;
+    this.n = 0; this.alive = true;
+  }
+  clapEnv() {
+    let env = 0; const n = this.n;
+    for (let i = 0; i < 4; i++) { const age = n - this.clapOff[i]; if (age < 0 || age >= this.clapDec) continue; const a = age < this.clapAtk ? age / this.clapAtk : 1; env += a * Math.exp(this.clapK * age); }
+    return env > 1 ? 1 : env;
+  }
+  render() {
+    if (!this.alive) { this.outL = this.outR = 0; return; }
+    const n = this.n; let body = 0, nz = 0;
+    if (this.clap) nz = this.noiseBP.process(this.noise.next()) * this.clapEnv();
+    else {
+      let raw = this.noise.next(); let f = this.pitchEnd;
+      if (n < this.g1) f = this.pitchStart * Math.pow(this.pitchEnd / this.pitchStart, n / this.g1);
+      if (this.fmAmt > 0) { f *= 1 + this.fmAmt * this.fmEnv.next() * raw; this.body.setFrequency(f < 8 ? 8 : f); }
+      else if (n < this.g1) this.body.setFrequency(f);
+      let b1 = this.body.next(), b2 = this.body2.next();
+      if (this.quant > 0) { // 707: quantise + hold the raw sources, decay in the "analog" VCA after (see KickVoice)
+        this.decPh += 1;
+        if (this.decPh >= this.decStep) { this.decPh -= this.decStep; const q = this.quant; this.hold = Math.round(b1 * q) / q; this.hold2 = Math.round(b2 * q) / q; this.hold3 = Math.round(raw * q) / q; }
+        b1 = this.hold; b2 = this.hold2; raw = this.hold3;
+      }
+      body = b1 * this.bodyEnv.next() + b2 * this.bodyEnv2.next();
+      nz = this.noiseBP.process(raw) * this.noiseEnv.next() + this.snapHP.process(raw) * this.snapEnv.next();
+    }
+    let mix = body + nz;
+    mix = tanhDrive(mix, this.drive);
+    mix = this.eqMid.process(mix);
+    mix *= this.amp;
+    if (this.gate > 0 && n >= this.gate) {
+      const fade = Math.max(1, (0.004 * this.sr) | 0), over = n - this.gate;
+      if (over >= fade) { this.alive = false; this.outL = this.outR = 0; return; }
+      mix *= 1 - over / fade;
+    }
+    if (this.chokeStep > 0) { this.chokeMul -= this.chokeStep; if (this.chokeMul <= 0) { this.chokeMul = 0; this.alive = false; } mix *= this.chokeMul; }
+    mix *= this.vel;
+    this.n = n + 1; if (this.n >= this.total) this.alive = false;
+    this.outL = this.outR = mix;
+  }
+}
+
+// ── HATS ─────────────────────────────────────────────────────────────────────
+// TR-808 cymbal/hat oscillator bank (six Schmitt-trigger squares) - Werner et
+// al. "The TR-808 Cymbal: a Physically-Informed, Circuit-Bendable, Digital
+// Model" (ICMC 2014) / Baratatronix 808 cymbal analysis: 800 / 540 (tunable)
+// / 522.7 / 369.6 / 304.4 / 205.3 Hz, then two bridged-T band-passes at
+// 7100 Hz (hats) and 3440 Hz (cymbal body), then per-voice high-passes.
+// Closed-hat decay is a fixed ~50 ms; open 90-600 ms. TR-606 uses the same
+// architecture with its own RC values (Baratatronix 606 analysis): 246.4 /
+// 308.0 / 367.0 / 418.2 / 440.4 / 627.2 Hz into the same 7100 Hz band-pass,
+// and the closed hat shortens the open-hat envelope (the choke).
+const BANK_808 = [205.3, 304.4, 369.6, 522.7, 540.0, 800.0];
+const BANK_606 = [246.416, 308.02, 367.0, 418.16, 440.4, 627.24];
+// TR-909 hats are 6-bit ROM playback at ~30 kHz (60 kHz clock / 2 - Colin
+// Fraser's 909 clone notes, HN61256 ROM) - hence the real ROM one-shots for
+// HM_909 and the 6-bit / 30 kHz decimation on the synthetic fallback.
+const BANK_909 = [3680, 5120, 6610, 7930, 9480, 11240];
+class HatsVoice {
+  constructor(sr) {
+    this.sr = sr; this.noise = new Noise(SEED_MAIN); this.sideNoise = new Noise(SEED_SIDE);
+    this.osc = []; this.sosc = []; for (let i = 0; i < 6; i++) { this.osc.push(new Osc(sr)); this.sosc.push(new Osc(sr)); }
+    this.env = new ADEnv(sr); this.bp = new Biquad(sr); this.eqHi = new Biquad(sr); this.sideBp = new Biquad(sr); this.sideEqHi = new Biquad(sr); this.sideAP = new Biquad(sr);
+    this.metalBp = new Biquad(sr); this.sideMetalBp = new Biquad(sr); this.metalBpOn = false;
+    this.sampler = new Sampler(sr);
+    this.alive = false; this.n = 0; this.outL = 0; this.outR = 0; this.rvb = 0; this.dly = 0; this.vel = 1; this.open = false;
+    this.crush = 1; this.amp = 1; this.sourceGain = 1; this.metalGain = 0; this.noiseGain = 1; this.width = 0; this.pan = 0; this.fmIdx = 0;
+    this.quant = 0; this.decStep = 0; this.decPh = 0; this.holdN = 0; this.holdS = 0; this.romGain = 0;
+    this.fmBase = [6100, 7300, 9200]; this.burstOff = [0, 0, 0]; this.burstCount = 0; this.burstAtk = 1; this.burstDec = 1; this.burstK = 0;
+    this.chokeMul = 1; this.chokeStep = 0;
+  }
+  chokeNow(sec) { if (this.alive && this.chokeStep <= 0) this.chokeStep = 1 / Math.max(1, sec * this.sr); }
+  setupBank(freqs, ratio, sideRot, sideDetune) {
+    for (let i = 0; i < 6; i++) {
+      this.osc[i].setWave(1); this.osc[i].setFrequency(freqs[i] * ratio); this.osc[i].reset();
+      this.sosc[i].setWave(1); this.sosc[i].setFrequency(freqs[(i + sideRot) % 6] * ratio * sideDetune); this.sosc[i].reset(); this.sosc[i].setPhase((2 * i + 1) / 13);
+    }
+  }
+  setupFmPairs(b0, b1, b2, modRatio) {
+    this.fmBase[0] = b0; this.fmBase[1] = b1; this.fmBase[2] = b2;
+    for (let i = 0; i < 3; i++) {
+      const b = this.fmBase[i];
+      this.osc[i].setWave(3); this.osc[i].setFrequency(b); this.osc[i].reset();
+      this.osc[i + 3].setWave(3); this.osc[i + 3].setFrequency(b * modRatio); this.osc[i + 3].reset();
+      this.sosc[i].setWave(3); this.sosc[i].setFrequency(b * 1.011); this.sosc[i].reset(); this.sosc[i].setPhase((2 * i + 1) / 7);
+      this.sosc[i + 3].setWave(3); this.sosc[i + 3].setFrequency(b * modRatio * 1.013); this.sosc[i + 3].reset(); this.sosc[i + 3].setPhase((2 * i + 2) / 7);
+    }
+  }
+  trigger(p, deg, acc, cut, vel, rom) {
+    const sr = this.sr, mode = p.m | 0;
+    if (!p.hum) { this.noise.reset(SEED_MAIN); this.sideNoise.reset(SEED_SIDE); }
+    // Filters deliberately NOT reset (JUCE): resetting mid-ring on 16ths clicks.
+    this.vel = vel; this.chokeMul = 1; this.chokeStep = 0;
+    const cutN = clampf(cut, 0, 127) / 127;
+    const isOpen = !!acc; this.open = isOpen;
+    const pitchFactor = Math.pow(2, deg / 12);
+    const decC = clampf(p.decC + cutN * (0.18 - p.decC), 0.01, 0.18);   // CUT lane -> DECAY (JUCE default)
+    const decO = clampf(p.decO + cutN * (0.65 - p.decO), 0.08, 0.65);
+    let d = Math.max(0.005, isOpen ? decO : decC);
+    // web TONE knob = JUCE hatTone (8500 default); JUCE hatPtch (no web knob) = 0
+    const tone = Math.max(500, p.tone) * pitchFactor;
+    const spec = clampf(p.spec, 0, 1), focus = 0.3 + spec * 3.5;
+    this.bp.reset(); this.eqHi.reset(); this.sideBp.reset(); this.sideEqHi.reset();
+    this.sourceGain = 1; this.metalGain = 0; this.noiseGain = 1; this.fmIdx = 0; this.burstCount = 0;
+    this.quant = 0; this.decStep = 0; this.decPh = 0; this.holdN = 0; this.holdS = 0; this.romGain = 0; this.metalBpOn = false;
+    let minAtk = 0.001;
+    switch (mode) {
+      case 1: // HM_808: real oscillator bank at circuit frequencies through
+              // the 7100 Hz bridged-T band-pass, then the high-pass. SPC
+              // blends a noise bed against the bank (JUCE semantics).
+        d = isOpen ? Math.max(d, 0.17) : Math.max(d, 0.055);
+        this.bp.set(1, Math.max(6200, tone * 0.76), 0.55); this.sideBp.set(1, Math.max(6200, tone * 0.76), 0.55);
+        this.setupBank(BANK_808, clampf(tone / 8500, 0.25, 4), 2, 1.013);
+        this.metalBp.reset(); this.metalBp.set(2, 7100, 1.5); this.sideMetalBp.reset(); this.sideMetalBp.set(2, 7100, 1.5); this.metalBpOn = true;
+        // x2.82 = measured RMS ratio between JUCE's bank (x3.2, HP only) and
+        // this circuit path (real bank -> 7100 Hz BP -> HP), so the 808 hat
+        // sits at the same level as the JUCE build at equal knob settings.
+        this.metalGain = (0.55 + 0.45 * spec) * 2.82; this.noiseGain = 0.40 - 0.30 * spec; this.sourceGain = 0.88;
+        break;
+      case 2: // HM_909
+        if (rom) {
+          d = isOpen ? Math.max(decO * 1.7, 0.20) : Math.max(decC * 1.6, 0.030);
+          // JUCE transposes the ROM with its PTCH knob (+-12 st). The web has
+          // no PTCH, so its TONE knob (spectral centre, 8500 default) maps to
+          // the same transpose: 12*log2(tone/8500), clamped like hatPtch.
+          const romSemis = clampf(12 * Math.log2(Math.max(500, p.tone) / 8500), -12, 12);
+          this.sampler.trigger(rom.data, rom.rate, 1.0, romSemis + deg, 4.0, 1, 25, 0, 1.0);
+          this.romGain = 1 - 0.55 * spec;
+          this.bp.set(1, 25, 0.5); this.sideBp.set(1, 25, 0.5);
+          this.setupBank(BANK_909, clampf(tone / 9000, 0.25, 4), 3, 1.017);
+          this.metalGain = 0.50 * spec; this.noiseGain = 0.10 * spec; this.sourceGain = 0.95;
+          this.sideAP.reset(); this.sideAP.set(6, 4000, 0.6);
+          break;
+        }
+        // Fallback (ROM not delivered yet): synthetic bank + 6-bit / 30 kHz
+        d = isOpen ? Math.max(d, 0.16) : Math.max(d, 0.040);
+        this.bp.set(1, Math.max(6500, tone * 0.80), 0.50); this.sideBp.set(1, Math.max(6500, tone * 0.80), 0.50);
+        this.setupBank(BANK_909, clampf(tone / 9000, 0.25, 4), 3, 1.017);
+        this.metalGain = 0.62 + 0.28 * spec; this.noiseGain = 0.34 - 0.20 * spec; this.sourceGain = 0.80;
+        this.quant = 32; this.decStep = sr / 30000; this.decPh = this.decStep;
+        break;
+      case 5: // HM_606
+        d = isOpen ? Math.max(d, 0.12) : Math.max(d, 0.030);
+        this.bp.set(1, Math.max(7200, tone * 0.85), 0.50); this.sideBp.set(1, Math.max(7200, tone * 0.85), 0.50);
+        this.setupBank(BANK_606, clampf(tone / 8500, 0.25, 4), 2, 1.016);
+        this.metalBp.reset(); this.metalBp.set(2, 7100, 1.5); this.sideMetalBp.reset(); this.sideMetalBp.set(2, 7100, 1.5); this.metalBpOn = true;
+        this.metalGain = (0.55 + 0.35 * spec) * 3.35; this.noiseGain = 0.30 - 0.15 * spec; this.sourceGain = 0.85; // x3.35 = measured level match vs JUCE bank (see HM_808)
+        break;
+      case 6: { // HM_RIDE
+        d = isOpen ? Math.max(0.9, decO * 2.5) : Math.max(0.30, decC * 5.0);
+        this.bp.set(1, Math.max(3200, tone * 0.45), 0.40); this.sideBp.set(1, Math.max(3200, tone * 0.45), 0.40);
+        const fr = clampf(tone / 8500, 0.25, 4); this.setupFmPairs(3050 * fr, 4480 * fr, 6890 * fr, 1.483);
+        this.fmIdx = 0.7 + 1.5 * spec; this.metalGain = 0.85; this.noiseGain = 0.20; this.sourceGain = 0.66; minAtk = 0.002; break; }
+      case 7: { // HM_TAMB
+        d = Math.max(d, 0.10); const q = 1.4 + 2.2 * spec;
+        this.bp.set(2, Math.max(4500, tone * 0.88), q); this.sideBp.set(2, Math.max(4500, tone * 0.88), q);
+        this.noiseGain = 1; this.sourceGain = 1.35; this.burstCount = 3;
+        this.burstOff[0] = 0; this.burstOff[1] = (0.014 * sr) | 0; this.burstOff[2] = (0.030 * sr) | 0;
+        this.burstAtk = Math.max(1, (0.0015 * sr) | 0); this.burstDec = Math.max(1, (0.045 * sr) | 0); this.burstK = Math.log(0.0001) / this.burstDec; break; }
+      case 8: { // HM_CRSH
+        d = isOpen ? Math.max(1.3, decO * 3.2) : Math.max(0.65, decC * 10.0);
+        this.bp.set(1, Math.max(3800, tone * 0.55), 0.38); this.sideBp.set(1, Math.max(3800, tone * 0.55), 0.38);
+        const fr = clampf(tone / 8500, 0.25, 4); this.setupFmPairs(3420 * fr, 5160 * fr, 7610 * fr, 1.387);
+        this.fmIdx = 2.4 + 2.2 * spec; this.metalGain = 0.70; this.noiseGain = 0.85; this.sourceGain = 0.50; minAtk = 0.006; break; }
+      case 9: { // HM_FM
+        d = isOpen ? Math.max(d, 0.13) : Math.max(d, 0.035);
+        this.bp.set(1, Math.max(5600, tone * 0.70), 0.55); this.sideBp.set(1, Math.max(5600, tone * 0.70), 0.55);
+        const fr = clampf(tone / 8500, 0.25, 4); this.setupFmPairs(6100 * fr, 7300 * fr, 9200 * fr, 1.414);
+        this.fmIdx = 2.0 + 6.0 * spec; this.metalGain = 0.90; this.noiseGain = 0.12; this.sourceGain = 0.80; break; }
+      case 10: // HM_TICK
+        d = isOpen ? Math.max(0.030, d * 0.5) : clampf(d * 0.5, 0.008, 0.040);
+        this.bp.set(2, Math.min(16000, tone * 1.3), 4.0 + 4.0 * spec); this.sideBp.set(2, Math.min(16000, tone * 1.3), 4.0 + 4.0 * spec);
+        this.noiseGain = 1; this.sourceGain = 1.25; break;
+      case 3: // HM_SHAK
+        d = isOpen ? Math.max(d, 0.25) : Math.max(d, 0.09);
+        this.bp.set(2, Math.max(900, tone * 0.48), 0.45 + spec * 1.2); this.sideBp.set(2, Math.max(900, tone * 0.48), 0.45 + spec * 1.2);
+        this.noiseGain = 1; this.sourceGain = 0.9; break;
+      default: this.bp.set(2, tone, focus); this.sideBp.set(2, tone, focus); break;
+    }
+    this.eqHi.set(4, Math.max(2000, p.eqF), 0.707, p.eqA * 18); this.sideEqHi.set(4, Math.max(2000, p.eqF), 0.707, p.eqA * 18);
+    this.env.trigger(Math.max(minAtk, p.atk), d, p.amp * 0.92);
+    this.crush = p.crush; this.amp = 1;
+    this.dly = p.dly; this.rvb = p.rvb;
+    this.width = clampf(p.wid, 0, 1); this.pan = p.pan;
+    this.n = 0; this.alive = true;
+  }
+  burstEnv() {
+    let e = 0; const n = this.n;
+    for (let b = 0; b < this.burstCount; b++) { const age = n - this.burstOff[b]; if (age < 0 || age >= this.burstDec) continue; const a = age < this.burstAtk ? age / this.burstAtk : 1; e += a * Math.exp(this.burstK * age); }
+    return e > 1 ? 1 : e;
+  }
+  render() {
+    if (!this.alive) { this.outL = this.outR = 0; return; }
+    let metal = 0, sideMetal = 0;
+    if (this.fmIdx > 0) {
+      for (let i = 0; i < 3; i++) {
+        const m = this.osc[i + 3].next(); this.osc[i].setFrequency(Math.max(40, this.fmBase[i] * (1 + this.fmIdx * m * 0.5))); metal += this.osc[i].next();
+        const ms = this.sosc[i + 3].next(); this.sosc[i].setFrequency(Math.max(40, this.fmBase[i] * 1.011 * (1 + this.fmIdx * ms * 0.5))); sideMetal += this.sosc[i].next();
+      }
+      metal *= 1 / 3; sideMetal *= 1 / 3;
+    } else if (this.metalGain > 0) {
+      for (let i = 0; i < 6; i++) { metal += this.osc[i].next(); sideMetal += this.sosc[i].next(); }
+      metal *= 1 / 6; sideMetal *= 1 / 6;
+      if (this.metalBpOn) { metal = this.metalBp.process(metal); sideMetal = this.sideMetalBp.process(sideMetal); }
+    }
+    let n = this.noise.next() * this.noiseGain + metal * this.metalGain;
+    let side = this.sideNoise.next() * this.noiseGain + sideMetal * this.metalGain;
+    if (this.romGain > 0) { const rom = this.sampler.next() * this.romGain; n += rom; side += this.sideAP.process(rom); }
+    if (this.burstCount > 0) { const b = this.burstEnv(); n *= b; side *= b; }
+    if (this.quant > 0) {
+      if (this.decStep > 1) { this.decPh += 1; if (this.decPh >= this.decStep) { this.decPh -= this.decStep; this.holdN = Math.round(n * this.quant) / this.quant; this.holdS = Math.round(side * this.quant) / this.quant; } n = this.holdN; side = this.holdS; }
+      else { n = Math.round(n * this.quant) / this.quant; side = Math.round(side * this.quant) / this.quant; }
+    }
+    n = this.eqHi.process(this.bp.process(n));
+    side = this.sideEqHi.process(this.sideBp.process(side));
+    if (this.crush > 1) { n = clampf(n * this.crush, -1, 1) / this.crush; side = clampf(side * this.crush, -1, 1) / this.crush; }
+    let e = this.env.next();
+    if (this.chokeStep > 0) { this.chokeMul -= this.chokeStep; if (this.chokeMul <= 0) { this.chokeMul = 0; this.alive = false; } e *= this.chokeMul; }
+    const g = e * this.amp * this.sourceGain * this.vel;
+    const out = n * g, sideOut = side * g * this.width * 0.65;
+    const panL = Math.min(1, 1 - this.pan), panR = Math.min(1, 1 + this.pan);
+    this.outL = clampf(out - sideOut, -1.25, 1.25) * panL; this.outR = clampf(out + sideOut, -1.25, 1.25) * panR;
+    this.n++; if (!this.env.active) this.alive = false;
+  }
+}
+
+class GurDrumsProcessor extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    const sr = sampleRate;
+    const o = (options && options.processorOptions) || {};
+    this.kind = o.kind || 'kick';
+    const V = this.kind === 'kick' ? KickVoice : (this.kind === 'snare' ? SnareVoice : HatsVoice);
+    this.voices = []; for (let i = 0; i < MAX_VOICES; i++) this.voices.push(new V(sr));
+    this.q = new Array(QLEN).fill(null); this.qw = 0;
+    this.evOff = new Int32Array(QLEN); this.evIdx = new Int32Array(QLEN);
+    this.romCh = null; this.romOh = null;
+    this.port.onmessage = (e) => {
+      const m = e.data; if (!m) return;
+      if (m.t === 'n') { this.q[this.qw] = m; this.qw = (this.qw + 1) % QLEN; }
+      else if (m.t === 'rom') { this.romCh = { data: m.ch, rate: m.rate }; this.romOh = { data: m.oh, rate: m.rate }; }
+      else if (m.t === 'stop') { for (let i = 0; i < MAX_VOICES; i++) this.voices[i].chokeNow(m.sec || 0.01); for (let i = 0; i < QLEN; i++) this.q[i] = null; }
+    };
+  }
+  nextVoice() {
+    let best = 0, bestAge = -1;
+    for (let i = 0; i < MAX_VOICES; i++) { const v = this.voices[i]; if (!v.alive) return v; if (v.n > bestAge) { bestAge = v.n; best = i; } }
+    return this.voices[best]; // steal the oldest (JUCE: quietest, ties -> oldest; drums all report level 1)
+  }
+  fire(m) {
+    const v = this.nextVoice();
+    const vel = m.vel === undefined ? 1 : m.vel;
+    if (this.kind === 'hats') {
+      // Closed hat chokes every ringing OPEN hat (808/909/606 share one hat
+      // circuit) - 4 ms fade, sample-accurate at the trigger offset.
+      if (!m.acc) for (let i = 0; i < MAX_VOICES; i++) { const o = this.voices[i]; if (o !== v && o.alive && o.open) o.chokeNow(0.004); }
+      v.trigger(m.p, m.deg || 0, m.acc, m.cut || 0, vel, m.acc ? this.romOh : this.romCh);
+    } else v.trigger(m.p, m.deg || 0, m.acc, m.cut || 0, vel);
+  }
+  renderRange(a, b, L, R, rL, rR, dL, dR) {
+    for (let k = 0; k < MAX_VOICES; k++) {
+      const v = this.voices[k]; if (!v.alive) continue;
+      const rv = v.rvb, dl = v.dly;
+      for (let i = a; i < b; i++) {
+        v.render(); const l = v.outL, r = v.outR;
+        L[i] += l; R[i] += r;
+        if (rv > 0.005) { rL[i] += l * rv; rR[i] += r * rv; }
+        if (dl > 0.005) { dL[i] += l * dl; dR[i] += r * dl; }
+        if (!v.alive) break;
+      }
+    }
+  }
+  process(inputs, outputs) {
+    const o0 = outputs[0]; if (!o0 || !o0.length) return true;
+    const L = o0[0], R = o0[1] || o0[0];
+    const o1 = outputs[1], o2 = outputs[2];
+    const rL = (o1 && o1[0]) || L, rR = (o1 && (o1[1] || o1[0])) || R;
+    const dL = (o2 && o2[0]) || L, dR = (o2 && (o2[1] || o2[0])) || R;
+    const n = L.length, t0 = currentTime, sr = sampleRate;
+    let ne = 0;
+    for (let i = 0; i < QLEN; i++) {
+      const m = this.q[i]; if (!m) continue;
+      let off = Math.round((m.when - t0) * sr);
+      if (off >= n) continue;
+      if (off < 0) off = 0;
+      // insertion by offset (ne is tiny)
+      let j = ne; while (j > 0 && this.evOff[j - 1] > off) { this.evOff[j] = this.evOff[j - 1]; this.evIdx[j] = this.evIdx[j - 1]; j--; }
+      this.evOff[j] = off; this.evIdx[j] = i; ne++;
+    }
+    let pos = 0;
+    for (let k = 0; k < ne; k++) {
+      const off = this.evOff[k];
+      if (off > pos) { this.renderRange(pos, off, L, R, rL, rR, dL, dR); pos = off; }
+      const qi = this.evIdx[k]; this.fire(this.q[qi]); this.q[qi] = null;
+    }
+    if (pos < n) this.renderRange(pos, n, L, R, rL, rR, dL, dR);
+    return true;
+  }
+}
+registerProcessor('gur-drums', GurDrumsProcessor);
+
+`;
+// Real TR-909 hi-hat ROM one-shots (the same recordings the JUCE build embeds as
+// BinaryData rom909_hat_closed/open.wav), mono-mixed 16-bit 44.1 kHz WAV, base64.
+const ROM909_CH_B64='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AgAYAAkA8P/6/xUAFAD8/wEAAgD1/+X/5////xQAFwADAPr/AQADAAYACgAHAAIA9//2//3/CQAFAPv/BQATAPz/6P/w/wQAAgD9/wUACgADAPX///8DAPH/3P/l/+7/5v/c//T/FgASAPn/+v/7//3//////wIAEQAcABsAEgAKAAAA9//8/wYABQACAP7/8//r/+n/5//m/+z/9v/4//X/7//p//T/AgAJAA0ACAADAP3/9//z////EgAPAAsAFgAlABgACwALAPr/7v8AABMAAgDx/+v/6f/v/wIA/f/t//v/EgAPAAAA9v/o/93/+f8VABIA/P/2/wQAAwDx/+X/6/8EABIAFAARAP7/5v/Y/+H/+/8GAA0AIAAgABEABwD7//r/AgAEAAIADQAVABUAEAAPAAMA/P8JAAsACAD8//f/8P/z//3/DQAhACwAGQD//w4AHQAFAPr/FAAqACAAFQAJAPr/9//9/wcABQACAAMABwACAPb/9f8HABAADQADAAAAAAAEAAcA/f/4/wUAEgAPAAcAAQD2/+f/6/8DAA0AAgD4//r/AAADABIAGAADAPD/4f/c/+X/9/8FAAoAAwAAAPn//P/y/+P/7v/7/wEAAgAMABUACwD4//D/7P/t//f/BwAKAAcABwABAAEACgAQAAAAAQAFAP3/9f/z//7/DwAeABcAAgD3/woAEwAOAA0AEAAMAAgACwAOAAYA8//x/wkAGgAQAPb/5f/o/+//9P/6/wcABQDy/+X/5v/r/+f/8P/3/+j/4//r//D/5v/Q/8j/2//+/xIACwAMABYACQDy/+3/8f/w/+r/8f/u/+r/6f/p//D/9v/1/+z/6//q/+//+P/2/+7/8P/9/wEAAgAEAAEA+P/5//j///8NABMABwD7/wIACQAEAAkADgAMAP7/+P8DAAQA/f8IABcAGwAKAPz///8EAA0ADwAMAAUACQAWABgAFQAVAA0ABAAMABMABwAMABcAEgDx/93/5v/+/w4ACgD1/+f/7v8BAA0ACAAKAAwAEQAIAPv/+f8CAA8AFAAOAP//AQAQABUABQDr/+X/+f8QABMAAAD2/wMAEQAQABIADAACAAUADgANAAIABgASABIACgD8/+f/3//s/wAA///1//L/9f/y//H///8MAAQA9P/v/+r/6f/s//P/7//h/+n/CgAgABcA/f/p/+j/+P8KACEAGwABAPH/7//t/+j/8P8JABMAGgAaABAABgAEAAQAAQD9/wMABgACAPj/6//z/wIABQD7//f//v8EAP3/7P/m//H/8f/r/+z/9P/3//P/9//9//v//P8EAAYABgD///H/7/8BAA0A/P/z/wQADwARABIAEgAQAAMA8P/v//n/BQAFABEAJQAnABUAAAD6//7/AQACAAAAAgD///r/AAATABgAFwAZABMADAANABMADQAHAPr/8v/0/wAAAQD+/wIAAgABAA0AFQAGAPb/9/8HAAEA9P/z/wMABwD1/+7//P8EAAAA+//0/+z/7//4//3//P/0//b//P8CAAsAGgAeAAgA8f/1//z/+v/+//7/8v/v//r////3//H/+P/9//v/+f/4//v/AgARABEADgALAAoADAARABkAFwAQAAYABQAEAP//AwAGAAYAAgABAP3/+P/8/wQACQAMAA0ADQD///H/7P/1//v////+/wEABAALAAoABAD7//f/+/8BAAkADAAHAP//AQAGAAkAAgD/////DgAcABMACgAAAP//9//w//D/AwAMAAMA9//w/+z/6//3//7/6//a/+L/9/8DAAoACgD9//7/BwAGAP//AAAIAAwACwAGAPn/8P/x//H/9f/t/+L/3//q//n/+//4/wQACgAEAAUADgATAAoABgAHAAQA+f/z//X//v8LABYAFgAPAAcAAAD//wcAGwAoABkADAAOABkAFQAHAAgADgASABIAFAAUABAADgAFAPT/9P8CAAAA/v8FAAoABAAEAP//+P/3/wIACwAOABAABADy//L/+f8AAAoAFQAaABIAAQDt/+T/8f8EAAkABQD4//D/7//5/wEACAAJAA0ADQAMAA4AEgATAAsABwACAPH/7//+/wIA+f/t/+z/9P8BAAcAAAD4//3/AQD///7/BgAMABMADgALAAcABQADAAAA+/8BAAwAFwAeABgADAADAAIABAAHAAUA/v/1//L/7//z//X/+f/7//v//f/7/wAAAgD9//3/BgAGAAYABAADAP///f/8//7/+f/z/+7/7v/w//T/AQAEAPn/5//f/+7///8OABcAEAAFAAAAAQABAAkADgAOABIACQD7/+7/6v/w//j/+P/z//T/+f/8/wUADAANAAMA/P/3//v/BAAMAA0ABwD///n/+f8CAAUABgAFAAUAAQD7//H/6f/x//v/+//1//r//P/+/wEAAAD5/wIAEQAKAPv/9/8BAAoADgAGAPf/6f/i/9//4//v//j/9//t/+T/4f/l//H/+f/4//7/CQAMAAcAEAATAA8ACAAAAPb/+f8DAAwACgAGAAsADwAKAAYABQAJABEAGQAUAAIA/v8DAAgADgASAAwA/v/3//n//P/4//b/AwAHAP7/9////wwABgAEAAsAAgD5//n/AwAMAA8ADwANAA8ADwAFAPv//P////z/AAACAP3/9//5////AgAFAAQAAAD4//P/9v/9/wkADgAOAAoAAwADAAcADgAQAAwABAD8/wEADgAMAPv/9v/2//z////9//T/6//y//7//P/2//P/9P/0//j/9P/v//P/9//5//z//f/6//P/8//3////BwAHAAAA+v8DABUAGgATAA4AEQAUABQADAD+//r/BgAMAA0ABwD7//f//v8GAAIAAwABAPb/6f/s//P/9v/8/wMA+P/z/wAABwAAAP3/AAAAAPr//f8FAAgAAwD4//X/8//1//n//f8CAP///v/7//r/+v/1//X/9f8AAAgADwAKAP//+//+/wEAAAADAAMAAQABAPr/9f/5//z/+v/6/wIADAASABAAAwD3//P/+P///wYADwAYABoAGAAOAAEA+f/1//z/BQAHAAUA/v/6//n//v////r/+//9/wAABQAMAAYA+v/8/woAFQAVAAwAAgD//wkAEwAPAAYA/P/2//f///8CAPz/9v/1//j/BAAFAPH/4f/k/+//+P/9/wAA/v/2//D/8//y//P/+v8BAP//+P/4/wEAAwD8//n/+v/9/wQADQASABMADQAAAP7/AwAIAA0ACgAJAAUAAQD//wEAAAD+/wEAAwADAAIABQAFAAEA+//5//7/AQAIAAwABAD1/+7/8//5//r/9v/1//z////8//f////+//j/+P/4//z/AQABAPj/8f/y//f//P8FAAYAAAD7//r/AQAIAAoABgD///v/9//1//T/+P8EAA0ADQAHAAMA/f/1//T///8IAAkACgAMAAwADQAMAAgAAQD3//X/9v/7/wIACgAKAAUA/v8AAAgADgAPAAcA/f/y/+n/7f/6/wMABgAJAAgAAwD7//j/+//8//z//v///wAABAADAAAA//8BAAIABAAEAP3/+P/4//7/CwAPAAcA9v/w//j/AwD///f/7f/u//n/BAAFAAIAAgAEAAcACQAJAAkACwANAAwACQAHAAQAAwAGAAwADAAOABEACgACAPv/9//5//3//v/2//D/8v/1//j//P/7//7/BgAIAAQA/P/2//f/AAAMABIAEQALAAUAAwACAAAA/P/1//L/9//9/wAA/f/7//n/9//8/////f/5//P/8f/1//n/+v/9/wIABAAGAAcAAwD+//7//P/4//n/BQAMAAcAAgD9//f/9P/6/wMACwAQAAwABwAFAAUA/v/8/wEACQAIAAgACAAFAAUABQAHAAUABgAHAAcABwAKAA0ADwALAAwADwAIAP3/9P/v//P/+v8FAAwACAAAAPz//v8FAAcACAADAP///f/6//f/9//+/wkADQAKAAkACwAHAAMAAgD9//r/+P/5/wAAAQD7//r//f8BAAIA/P/4//r/BAAGAAMA/v/8////BwAOAA0ABgADAP///v/9//3//P/6//z//f/8//r/+/8AAAkACQAFAAAA/f/4//b/9f/5/wMADAAMAAQA/P/4//r//f8BAP3/+P/4////BwALAAgAAgD//wUADgAVABMAEQAUABIADQAOAAsABQAFAAsADgAFAPv/9v/2//n/+//+//7//f/6//3/AAADAAgAEQAWABEACQAIAAUABAAEAAQABAAFAAoACwANAAkABgAGAAkABQD8//n//P///wMABAADAAIABAACAPz/+P/6//f/8f/t//L//f8IAA0ABgD4//L/8P/w//T/+P/3//P/9v/4//b/9v/3//n/AQAGAAEA/P/+/wMAAAD8//v//P/8/wAAAwAFAAcACAAJAAYA/v/4//z/BwAKAAEA+//6/wIADwASAAwAAwD//////f/7//j/+v/8/wEAAQD+//7////9//f/8//0//n/AAAEAAgACwAKAAkACAALABAADQAIAAYACAAOAA4AEAAMAA0ADQALAAoACgADAP/////+//3/9//2//X/+P/5//b/9P/6/wIACAAKAAgAAwABAAEA/v/4//v///8CAAUABAAHAAsADAAGAAIAAwADAAQABAAHAAcABAD///z//P/9/wAAAwAEAAEA9//z//T/+f/8//v/+P/2//P/9v/2//f//f8BAPz/8//1//r//v8CAAMAAQABAAQACgAPAAsABAAAAP//AAD+//3//f/9//7/AAABAAQABwALAAwABwAFAAIAAgAEAAMAAwAHAAoACgAHAAAA/f8AAAEAAgABAAMABQADAAAA/f/6//f/+P/9////AAAAAP////8CAAcABwAEAAAA//8CAAQAAwD///z/+//5//v//v/9//v/+v/7//7/AAAAAAAA/f///wMAAwD+//r/+v/7//v///8DAAQAAgAAAAEAAAAAAAMAAgAAAAAABAAFAAYACQAIAAQA///+//3//f/+/////P/4//j//P////3/+v/6//v/+v/5//r//P8CAAMAAwACAAAA//8AAP7//P///wIAAQD+//3//P/8/wAAAwABAPz/+v///wMAAgD8//j/+v/8//z//f/8//z///8GAAoABwAEAAQABgALAAwACwAGAAUABwAIAAsACgAHAAMABAAKAA8ADgAJAAcABgAEAAQACgAOAA0ABwAEAAMAAwADAAMABAAFAAcACgAJAAgABAD9//j/9v/4//r/+//4//b/+f/6//n/+f/4//f/9v/2//j/+P/3//j/+P/4//f/9v/4//f/+f/6//n/+//+/wEA/////wEAAwADAAAAAQACAAIABAAHAAYABwAJAA0ACwAIAAYAAwD///3//f/8//v/+//+/wAA///9//v//P/+/////v/9//r/+P/4//z/AgAEAP3/+P/3//v//v////v/+f/7/wAAAwAFAAUABAACAP//AAAAAPz/+f/5//b/+P/8/wMABAAAAAAAAgACAAIAAwAFAAcABwAHAAYABAADAAMAAgABAAEAAQACAAAA/f/9/wEABAACAP////8AAAAA/f/6//7/BAAGAAcABQAAAP//AQABAP///v8BAAUABQAAAP//AQACAAQABwAJAAkACQAHAAIA/f/7//z///8AAAEA/////wIABAAGAAYABgAJAA0ADQAMAAoACQAIAAcACgAKAAgAAwABAP7//v8DAAIA/P/z/+//8//4//n/+P/3//v/+//5//b/9f/5//v/+//7//v/+//9//7/+f/4//3/AgAEAAMAAQABAAEAAQD+//r//P8BAAMAAQAAAAAAAAABAAMABQAEAAMACAALAAgABAAFAAoADAAKAAYABAAGAAYABQACAA==';
+const ROM909_OH_B64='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vv8dACUAEwAjAAsACwBpAG0A3P+f/9r/u/+C/8f/CADq/+7/FwDr/7//HgB4ADsA4v/q/xIAGAAVAAsA6//T/9n/5//8/woA9P/a//T/EgAAAOP/6//x/+j/9f8CAO7/4f8BACAAJAAlAB0AAADv//T/8f/v//f/8v/x/w0AHQACAO3/7f/3/xIALAAcAAAA9P/s//P/EAAVAPb/7f/7////DgAwACIA8v/j//L/8//x//X/8f/4/xEAGwAJAPb/7f/5/xkALwAeAAQA8P/y/xMALwAVAPT/9P/0/+//DQAuABIA7P/s//H/6//1//X/6f/6/xMACgD7/w0ALAAqABIA/f/u/+3/7f/5/x0ALQAGAOD/5v/1//L/8f/1//P//v8RABAA+//5/xQAKgAfAAAA7v/0//j/7//w//7/EQAhAB8AAwDu//b/AQD3//L/AwAdACsAJwAJAOz/+P8gAC8AEwD3/+//8v8AABkAJQAQAPT/7P/1//f/9v8JACsAKQABAPn/HQAoAAMA9v8KAAgA8f/s//P//v8aACcACADw//L/8f/w//r//P/2/wYAGgAPAP3/+P/1/wIAJgAuABIA/v/y/+//BQAdAA0A9//4//r/8v/1//n/9f8BACAALAAYAPj/7f8FABkA/f/j//z/IwAiAAcA8v/l/+v/9f/z//D/BQAYAAQA7f/8/xkADQDu//T/EQAPAPT/6f/y//f/9v/4//f/8f/1/woAGAAFAPH/AQAYAAsA8//v//f/AwATAAIA5f/5/xoABQDn//H/9P/n//z/FgAGAPH/8f/1/wMAFwAFAOb/7v/4/+r//P8mACIA///7/wUA+f/m/+L/6v/w/+7/7f8EACEAGAD8/+r/4//l//3/CQD3/+D/4//2/wgADAD7/+v/8P/1//L/8//5//j/9f/2/wEAEgAQAPr/7f/3/wYAHQAnAAgA9P8KAAwA5//n/w4ACgDq/+7/9v/r//n/EQAKAAEACwAJAPL/6f/x//T/8P/w/wEAHQApAB4ADQD4/+H/5v/x/+7//P8hACQAAAD7/wgA///t/+v/7//w//L/9f8DACEAJAABAO7/9//5//P/8//2//X/9/8BABQAGQD///H/EAAhAAMA8v8KABkABgD3//f/+v/5//L/+/8UABkAAAD1/wEA/v/4//z/+P/+/xkAHAD8//b/EwAmACMADQDx//b/FwAWAPL/8f8RACAAJAAlAAoA5//s/wEABgD7/+v/6f/0//L/6P/+/xkADwD2//b/+//1/wEAFwAVAAEA8v/0/wkAGwAMAPP/+P8WACgAFADz/+X/7P/r/+v/BAAZAAEA7/8LABgAAQAAABIAAQDn//f/FAAbABwAEwD6/+j/6//u/+z/7//w//D/9f/y//L/BwAZAAQA7v/0//j/7/8AACUAKgAgACQAHAAAAOv/7P/t//3/HAAjAAQA7v/t/+z/7f/z//H/7v/z//H/7f/+/xsAIwAOAPT/6v/1//j/7v/y/wgAEgAFAPn/8//2/w4AGQABAO3/+f/7//T/CAAkAB0ABADz/+j/8P8FAAkA/P8AABoAHQAAAOr/7//3//L/+P8VACIADgDy/+j/+/8bACIAAgDq/+r/7P/s//H/8P/s////EwALAPn/8//1/wIAHAAmAAsA9v8IACEADwDw/+n/8P/u/+//9f/w//T/DwAZAP3/7/8FABMAAQDx/+7/+f8KABsAHwAVAP3/5v/i/+r/9v8OACAACADo/+f/8P/r/+//9v/y/+3/9f8DABoAKAAJAOb/8f8PAAgA8P/r//3/FQAjABcAAADy/+T/4f/6/w4ACAD2/+j/6v8BAA4A/v/q//D/8//v/wAAFgANAPf/8//4//v/+v/8/w0AJAAhAAUA9P/z//z/CwAYAAQA8v8CABkACwDy//D///8JAA0ABADy/+//AAAUABAA/v/z//n/+/8BABUALQAjAAMA8//3//f/9v/7//7/+v/5/wUAGQAYAAEA8P/+/xIAFAAJAP//+P/9/xUAKwAgAAQA9P/z//n//f/+//3/AgASABwADgD5//T//f/7//X/AAAUABQA/v/y//n//f/6//z//f8BABUALwAlAAIA8/8EABoAIwAiABMA+f/m//X/DgAGAOz/8P8LAA4A9f/p//X/AgAMAAsA9v/m//b/DwAOAAAABQAMAP7/7v/9/xYAIgAgAA8A9P/m/+7/7v/r/wEAEwAAAOn/8P/0//P/BAAWAAQA8v/x//f/AwAeACEAAADp//j/CgAIAP3/8f/x/wEAFwAfAA0A8v/n//H/9//x//X/+//0//T/CQAiACAABQDt//L/DwAWAPj/7f8JABAA/f8BABEA///t/wcAGQACAO//9P/7/wkAIgAaAPb/6v/1//T/8P/4//f/9f8KABkABADy//f//v/5//r/+v/4/wgAJQAoAAwA8f/5/xIAEgD5/+7/9v/y//b/DgAVAP3/8v/+//v/+v8PABcA///w//b/+f8IACAAFwD3/+v/8v/5/woAFAD6/+X/AQAeABQA/f/z/+j/7/8HABAAAgDz/+3/9/8LABAA+//x/wcAGAAFAPD/8//+//T/7/8CABgADgD3//P/9f/z////EgARAP7/8P/y/wIAFAAKAPX/9P/6//P//v8ZABIA9//1/wAA+P/2/wEA///3//7/AAD2////GgApABsAAADv//z/FAAQAPT/9P8VACYAEQD7//H/7P/2/w0ADwD0/+n/AwAQAPr/6P/y//n/9v/9/wIA///+/////v8AABIAHgAOAPz/AQAfAC4AGAD9//j/+//1//7/EgAYAAQA9P/z/wAAFQAWAAAA9/8OACQAHgADAO//9v8TACEAEQD7/+7/7v/z//n//P/7//7/DwAaAAcA9P8HACAACwDz//z//v/z/wMAHgAOAPf/BAAZAA8A///1//n////7//f/DgAgAAcA9P8EABcADAD8//T/+v8LABUAAwDz//f/+f/z/wAAHgAjAAcA7//u//T/8f/z//j/9v/8/xcAJgAQAPr/8P/s//b/EAAiAB4AFAAAAOf/6/8GAAkA8P/m//7/GAAVAP3/6f/m/+v/+P8OABcAAADn/+X/7//t/+j/8v8FAAsA/f/u/+v/+f8LAAwA+P/s//T/+P/u/+//9f/z//X/+//3//X/+//5//X/CgAjABcA+f/t//D/8v/x//D/8//2/+7/8/8MABwACQDz/+r/6f/5/wsABgD+/wUABADv/+r/9//0//L/DwAhAAkA+v8FAAgA9//s//z/GAAdAP7/5P/p/+7/5//4/wwABAD6/wcABgDp/+r/CAAIAPX/BQAeAAkA8P/8/wQA7P/k/wEADwD9/+z/8f/w/+//AgAVAAQA7f/7/xEACQDy//L/+f/x//T/EQAkABQA/f/x//H/+P/3//H///8SAAoA8//x//n/9f/+/xMAEwAAAPb//P8AAP///P/9/////f/5//7///8BAAQAAgD+/w8AIAAIAPL/BgAdAAoA+v///wEA+f8BAB4AKQAXAPv/8f/2/wEAEwAmABkA+P/s////FgAfAA0A8f/u/wcAEAD7/+v/8f/8/wsAIAAcAP7/7P/0//f/7/8CACQAIAABAPb/8f/t/wAAFwAFAO//9//6//H/AgAeACAAHwAbAP3/5f/4/xMAFwAKAPD/4v/7/w0A+//k/+z/9P/u//L/+v/2//T/AgARAA0A+v/v//v/CAAPAAgA9f/q////EAAIAAQADAAGAAAACwAIAPP/8f/6//P/+/8SAA0A8v/0/wgAGQAiABoABAD0/+v/6//6/wgAAQDv/+v/9P8AAAsAAADu/+//9//1//P/+f/7/wYAIgAlAAQA7P/2/w8AHwASAPv//P8WABYA+P/n//L/8//q//v/DwAEAPH/8f/4//P/8f/2//b/9P/6/wgAHgAcAP//7P/3//j/7v8BABgABQDw//f/+f/w/wAAFQAMAPn/9v/7//z/+//5//n/+v8AAA4AFgACAPD/BwAnABsAAQAAAAoAAgDz/+3/8/8BABYAHQAFAOf/6/8FAAQA7//o/+z/6f/z/wkACQD5/+//7f/4/xAADADs//P/EQAKAPv/CwAPAPD/8P8OAAoA+v8EAAoA9v/u//f/9f/z//n/9P/6/xIAEgD3/+7//P/5//H/+f/8//L/+f8MABAAAwD6//v/AAD///j///8YACgAGgAAAPX/9v/8//r/9/8HABgADAD//xMAJQARAPb/8f/4//j/9//7//z/+//8/wkAIgAmAAwA9//4//v/+f/7/////v8EABoAJgAVAPz/9P/9////+v/8/wEA/P/6/wwAGAANAAoAFwAMAPX/AAAeACYAHQAUAAAA7//z//v/9v/3/wEA+//2//7/+//0/wYAGgAMAPn/+P/9/woAGwAJAPH/AQAcAAsA9f/5//z/9//9//3/9v8GABwACgD2//3////1/wAAGgAhACEAGgAAAOr//f8QAAYA9v/y//b/+P/3//v/DAAVAAIA8P/2/wAA+//5//n/+/8JABUAAQDv/wEAHwAeAAUA8v/u/wIAHAAZAP7/6v/2/wsAGAAMAPX/6P/5/xIAGQAEAPD/7v/v/+z/8/8FAAcA9v/q//D///8KAAkA+f/v//n//P/z//n/DgAVAAMA9//6//7/+//6//z//v8MACUAIwACAO///f8LAAYA/P/x//L/BAAWAAkA9P/7/w0ACgD4//D/9/8DABcAIwAPAPH/8P8FAAoA/P/x//D/+P8OAB8AEgD3/+7/9//2//P/+P/6//j/BgAgAB4AAADw//7/DwANAP7/8v/0//r/9//z/wAAHAAjAAsA9P/1/wcADgABAO//7/8AAAsABgD4/+3/8f8DAA8ABADz//P/+//3//L/AAASAA4A/v/2//f/+f8AAP//+P8BABMADgD7//b/+//4//3/EQATAPz/9f8MABYAAAD0//f/+v/2//r////6//r/BwAUAAsA/f/0//r/CgAeACAABwDy//P/CgAfABYAAQDy/+3/8v8GABEA+v/q/wMAFgABAPD/+//5//L/BAAWAAMA8f/4//r/8v8BABYACADy////FwAOAPb/+/8TABIA///2//r/9////xIAGAAFAPn//f8EABQAJQAdAAAA9P/8//r/+f8MABYABQD6//n//P8MACMAGwABAPf/9f/4/woAEgD9//H/CAAYAAgA+f/3////EgAXAAMA+P/+/////f8AAAAAAQATABoABQD5////AQD7//z/AgD+//z/CgAiACMADgD8//X//P8HAA4ACgAGAAkACAAEAAgABQD1/+7/AQARAAoA/f/4/wYAHAAZAP3/7f/w//L//v8YABkA/P/s//L/7//u//b/8//w/wEADQAAAP//CwACAO//8f/1/+7/+P8VABwAAwDx//D/8v/0//j/9P/v//f/CwAdABQA+//t//P/8//y/wEADgACAOv/8v8MABcAAgDv/+v/7v/t/+7//f8UABQA+//l/+j/7//r/+3/9v/y//f/EAAaAP//8/8BAAAA6//p//P/7//w/wYAGAAYABEAAgDq/+X/7P/s/+r/8P/y//P/9v/2//T/+/8OAB4AFwD9/+3/+P8QABgABgDt/+r///8LAAAA7v/s//f/BAAHAPr/6f/u//7/CAAGAPf/6//2//z/8f/3/w8AEQD///f/9v/6/wsAEgD9//H//f/5//j/DwAWAPv/8f8JAB0AGAAFAO//8/8NAA0A9f/w//n/9v/1//3/+v/4/wAA///3/wAADgAaACQAHwAHAPj/9P/w////FAAKAPH/+P8MAAoA+v/w//T/+v/5//T/AgAQAAAA/f8ZACEAAwD+/xAABwDw/+7/+v8GAA4AAwDz//P///8MABwAFgD9//D/9v/8/wgAEgD+/+z/BwAUAPz/8P/+//n/9/8KABMAAQD5//n/+v///wEA+v/+/xAAFgAIAPn///8ZACQADQD6//j/+f/5//r/+v8DABUACgDz//7/FgANAPf/9//9//j/9//6/wUAGgAhABsAEAD7/+7/AAAOAAAA//8KAPz/6P/6/wsA///v/+//+f8GAAgAAAAGAAsA9v/q////CwD8//T/+P/3//f/9//8/w4AEQD3//L/CwARAPn/8f/6//n/9P/4/wMADgALAPj/8P/8////9v/8/xAAEwD+//b/CAASAAIA8//4//v/9v/3/wAADgAcAB0AFgAUAAsA9P/l/+3/9f8AABcAEQDv/+b/AQAKAAAA8//u//D/9f/1//T/9//3//T/9//8//v/+v/7/wEADgAHAPH/9P8OABgAFAAUAAUA7P/z/wsACgD6//L/8//2//r/+P/1/wEAEAAKAPz/8v/2//z/+P/y////GAAZAAEA8v/w/+//+v8RABsABgDt/+7/AQAJAPj/7P/9/wwAAQDw//H/9//z//7/EAAHAPH/8//9//X//f8UAAsA8f/5/xEADQD6//L/+P8EAA4ABQAAABIAHgAIAPP/9P/4//f/+f/6//v////8//3/CAAUAA0ACgARAAsA+//x//v/CwAPAAEAAgAbAB0AAADw/wEAFQAZAAsA+P/w//b/9f/1/wcAEwADAPX/+//6//n/BwAPAAUACAARAAIA8/8BABgAHQAYAAwA///y//D/+P8IAAwA+v/0/wwAFwACAPb////8//v/DQAZAAcA+v8HAB0AIgARAPn/8/8FABsAFQAAAPD/7v/0//f/9//3//n/+f/9/wwAIAAcAP//7/8AAA4ABgD1//D/9f8BABYAGgAIAPb/8f/1//z//P/5//z////7//z/AgD8//j/DAAZAAUA+P/9//7/+v8BAP//+f8JABYABAD3//3/+v/3/wcAFAAFAPj/9v/7/wkAEgACAPT/+f/9//n/BgAeABoAAgD3//X/9/8DABcAGwAEAO7/8/8GAAcA+P/w//L/9//4//f/+f/7//j/AQAZACAABADy//f/9//x//3/DQAGAAAACAAJAPX/8P8HABsAEQD8//H/8f/0//b/+P/5//b/9f///wwADAD7/+//+f8HAAsAAwD5/+//+f8MAAwA//8GABwAEgD8////CgAAAOz/8f/6//T/8P8AAA0ACAD6//H/9v/7//b/9/8KABMAAAD0/wIAEgAGAAEAEwAdAAcA8v/0/wYAFQASAP//7v/t//T/8//t//f/CQAMAP7/8v/0//f//P8LABIAAADx/wAAGgAaAAQA9v/y//H/8//7/wYACwD+/+3/9f8IAA8ABwD9//b/+v8JABAAAQD1//n/+f/1/wQAFQAIAPX/9/////r/+/8BAPz/+P8GABIACAADABQAHwAPAPf/8v8CABYAGAAFAPP/9f8JABkAEQD8//D/8//3//X/9f/9/w0AHAAVAP3/8f/4//v/+P8EABwAHAAHAPj/9f/5//3//f/9/wgAHQAgAAoA+P/2//z//P/7//3/AQAAAP7//////wAAAQAAAAEAAAABAAEAAAABAAIAAQAEAAQAAwAGABMAGgAMAPv//P8JABUAEQAFAAAAAgAHAAUAAgAEAAQAAwACAAQAAwACAAQABAAEABEAIwAnABAA+v/8/w8AHQAbABoAGAAMAPz/8v/y//z/CgANAAAA8f/1/wEACgAIAP3/9f/7/wAA+v/9/w8AFAD///X//f8AAPz//v8AAP7//f8GABgAIQASAPj/8v8GAA4A/v/z//X/+v8JABsAFAD8/+//8f/2/wIAEgATAA8ADwADAPT/9v/+//n/9v/8//H/5f/3/wYA9v/k/+7/9P/r/+//+v/z//D/AQANAAEA8//x//H/8f/8/wYABADz/+7/BwAZAAcA9v/+/wIA8//o/+7/7f/s//7/BwD8/+z/8f/1//L/9P/5//j/AQAXABkA///r//f/CAADAPX/8//0//P/+/8LAAkA+P/w//b/8//0/wYADgD7/+3/AAAWABUAAgDy/+//8//y//T/CQAcAA0A+v8BAAUA9//s//H/8v/y/wEACwD+//H/8//3//n/+//5//v/CgARAAEA9P8CABoAGQAHAPj/9P/5//r/9f/3/wQAFAAaABcADAD6/+3/8v/3//P/9P8BAA0ACQD9//b/+v8GABAABwD3//X////+//j//f////n/AQATAA0A+v/4////+P/7/xIAFAD6//b/DAAPAP//+P/4//r/DQAfAAwA+v8EAAwA+//0//3/+f/x/wUAGwASAAAAAgAFAP//AAAGAP3/7//7/woAAQDx//b/CQAKAPf/7//5//v/9f/5/wcAEgAaABoACgD3//H/9v/0//P/+P/8//n/+v/+//3//P/+//7//P/8//3//v/+//7/AAAAAP3/AgAVACIAFAD///b/+f///wwAHQAUAPr/7//4//r/9f8BABoAGwAEAPX/9f/4//f/9//3//b/9P/5/wUADAAAAPT/9v/+//r/9/8EABUACADz//n/DQAOAPz/8//8//v/9//7//z/+v/7//7/AgATACIAFAD5//X/BwAOAAAA9P/4//j/9v/6//3/+f8DAB0AGQABAP//CQACAPb/9P/2//f/AgANAAcA+P/z//r//f/3//n/BwAVABcAFgAKAPX/7v/1//P/9P8FAAwA/P/x//T/+f8IABoADQD2//D/9f/1//X/9v/7/wwAGQAMAPf/7v/x//X/9f/x//7/EAAJAPX/+/8LAAYA+P/y//L//f8LAAMA8//x//f/8//8/wwAGAAYAA4A/f/x//L/8////xIAFAAAAPL/8//z//X/+f/3//X//v8PABoAEAD4//L/BAANAP//8//3//n/9v/6//z/+//9/////v/+/wUAFwAiAB0ADwADAPj/8v/+/w4ADgABAPr//f8AAPz//v8KABQADQAAAPv/AAALABwAHgAMAPr/9//8//v/+f/7//3/+//9/wEAAQD+/wMAEAAaACAAHgAOAPv/9v/6//v/+//8//v//v8MAB4AGwAEAPf//v////v/BQAXAA4A/P/8/wEA/f8CABkAIwAVAAMA+v/4///////4/wEAGAAdAAwA/v/2//X//v8OABsAEAD7//P/+v/5//b/BwARAAAA8/8CAA4AAwD5//b/+v8JABAAAAD1/wIAEgAZABoADAD+/wEABQD6/+3/8P/2//f/+P/1//v/CgANAP7/9f/6//v/+P8FABgAFgACAPX/9P/4//n/9v/7/wgADQAAAPT/+P/+//n/9f8CABAACgD7//X//P8FAA4ABQD3//f//f/7//j/+f/8//7//f/+/wgAHgAcAAIA9f/7//j/9P8BAA8ABwD5//T/+P/5//b/+/8JAA8AAAD1//v//P/4/wUAGAAaABUADAD5/+3/9v/4//L/AAAWABMA/v/y//P/9v/4//n/+//7//b/+v8IAAsA/f/2//n/+f/6//3/+P/9/w8AEAD8//b//v/6//j//v/7//3/DwAQAPr/9/8MAA4AAAD5//r/+f/7/wYAFwAbABUAEwARAP7/7f/2/woAEgAKAPf/6//8/wkA/P/t//X/9v/w////DgADAPb/9f/5/wMADgD///L/AQAQAAIA9//3//f/AgAYABQAAAD//woAAwD0/+//+/8GAAcA/P/z//X/9//5//z/+//+/wIAAAD5//v/CAAQAAcA+f/2/wMADwAMAAEA+v/5/wIADwAKAP3/+//9//z//P/9//7///////7/BQATAAwA+v/9/xQAHgAOAAEACQAaABUAAADz//3/EQAYAAwA+//z//j//f/7//n/AQAVAB0ADAD4//f/BQAOAAQA+f/0////DAAOAP//9/8GAB0AGQABAPb/+f/4//b/AAAMAAoA/v/2//j//P/9//z//v8GABEAEQADAPz/AQAPABQADAAAAPn/AQASABYABwD+/wkAHwAcAAcA+//6//z/+v/7//3//v/7////DAAcABoABQD2////EAAOAPv/+f8MABsAEgABAPn/9f/9/wcADAAAAPb/9//8//v//P/9//3//P/+//3//f8FABkAFwADAP7/DQAYAAkA9//0//b/8//4/wUACwD+//P/9v/7//j/9v/7//r/9v///xQAGQAIAPb/8v/0//T/8f/y//P/9f/3//b//f8OABgACwD0/+7//v8HAP7/7v/0/wcAEAABAO//6//u/+3/7v/8/wwACwD6/+r/6v/x/+7/6f/y/wEABQD7//D/8//4//j/9v/5//z/+v/5//7/CgAWABcADgAAAPX/7f/z/wAABQD///L/7v/3/wMABgD7//D/9P/5//X/9P8AAAsABAD1//L/+//8//T/+f8KAAsA+f/x/wAACQD///L/8v/9/wcADAABAPX/9v8DAAoABQD9//b/+P/8//v/+f8GABoAGgAFAPj/9//5//j/+f/6//r//P/8//r/AgAWABwACgD7//n/+v8AABEAGgAJAPr/BAAXAAwA+P/y//X/9P/3//r/+P/6/wUAEwAXABQABwD3//D/9f/0//T/BAAVABEAAQD1//L/+f8FAAsAAgD3//T/AAAKAAgA+//z//r//f/4//v/BQATABgACgD1//P/BQALAPr/8P/4//n/9v8EABgAFQACAPj/9P/2//f/+f/3//j/AAARABsADgD5//T/AgARABQAEgAFAPT/7//0//L/8/8DAAsA/v/z//f/+P/4//r/+P/4//7//f/7/woAHAASAAAA+f/3//f/+//8//n//f8GABMAGgAKAPX/9/8KAAsA+//1//j/+P/5//z/+//7//7//f/6//z/BwAYABgAAwD2//f/+P/2//3/CwAYABEA+f/v/wAACgAAAPX/9f/2//r//f/4//r/CwARAAEA9//4//v/BgAXABIA///1//b/9v/3////DgAWAAgA9f/y//f/9P/2//z/+v/4//3/+//7/w4AGwALAP//BAAGAAAAAQAFAP3/8P/y/wEACwADAPP/+P8JAAkA+v/y//b/AAAJAAUA+P/y//n/+v/2//r/BwAVABMAAQDx//f//P/0//n/DgAUAAEA8v/v/+7/9/8JABIABADz/+7/8f/x//L/9P/0//P/9f/3//b/+/8HAAsAAwADABIAFQD///D/+f8KABMAFAAPAAEA8v/x//f/9//1//j/+v/+/woAFwAXAAwAAgD1//L//v8HAAUAAgAGAAkA///2/wMAFgAUAAMA+f/5//r//P/+//v//f8AAAAAAAAEAAIAAAAEAAMAAgAQABkABgD9/w0AGAAJAAAA//8AAAsAHwAZAAQA/v/+//7///8AAAAAAAAIABgAHgAPAP3/+f/9//3//f8AAAAA/f8AAAwAHAAcAAkA+f/6////BAAXAB4ACQD8////AQD+//7//v/9/wEA///8/wYAEgAIAP3/+//9/wgAGQAaAAUA+P/7//7/+//4/wAACQAMAAUABwAKAAAA9f/6/wAACQAXABoADAAAAPn/8v/5/wcACAD+//f/9v/7/wkAFgANAP3/9P/0//v/BAAHAPv/8f/2//z/9v/1/wMACwABAPf/9//3//j//P/4//j/BgAQAAQA+//8//7/BQATABIAAQD1//X/9//3////DAAXAAoA+P/z//n/+f/4//v/+P/8/woADQAAAPb/+P///wsAFwAMAPb/8f8BAAkA///0//z/CAAFAPb/8//6//n/9v/9//7/9//8/wwAFwAQAAEA9v/0//z/BgAJAAEA9v/2//z/+v/3/wEAEQAXAAkA+v/1//j/+f/3//f/+f/5//r/+//3//z/BwAKAAEA+P/3/wAACwALAP7/8//5//7/+f/6/wYADwAGAPn/+P/+//7/+v8AAA0ADQABAPj//f/+//v//P////7//f/+//3//f8BAP//AQAOABIAAgD4////AAD9/wkAHAAWAAEA+f/6//f/+f/9//n/+/8IABAABQD7//r//f/8//n//P8KABkAEgD///b/+v/7//n/+/////3//P///////v8AAAAAAAD+////AAD9/wAAEAAcABEAAAD6//3//P/8/wAA///8////AAD7//7/CgAQAAgA/v/7/wIAEAATAAcA/f8BAAQAAQAAAAkAGAAcABAA///5/wAAAAD7////CgAQAAcAAAD+////AQAGAA8ACgD+//7/DgAQAP7/+v8OABIA/f/4/wgADQACAAQACwAAAPX/AAAOAAUA+f/6/wAAAAD//wEAAQABAAAAAQABAAIAAQABAAkAFwAfABAA/f/6/////P/8/wwAGwASAP//+P/4//z/BwAYABcABQD6//j//P/8//r//f/+//z///8NABsAEgAAAPr/+f/+/woADgD///f/BwAPAAAA9f/7//3/+f8EABAABAD3//r////7//3/AAD+//z////9//v/BAANAAQAAAAIAAUA+P/2//7/+v/9/w8AFgAFAPb/9f/2//X/+P/5//j/+f/7//r/+v/9//v/9////woACQD///j/9//6//r/+P/+/wsAEQACAPL/7v/w//D/8//0//D/+P8FAAIA8v/s//T/9P/0/wMAEgALAPv/8f/w//b/AQAFAPv/8f/8/w4AEQAAAPP/8//2//X/9//3//P//P8KAAQA9P/1/wcACAD5//T/+P/3//f/AwARABIADQAEAPb/7P/y////AwABAAEAAAAAAPf/8P/2/wQAEAAPAAEA8v/2/wYABQD0//D/+f/2//r/CwALAPj/8//8//f/9/8HAAoA/P/1//n/+//+/////P8BAAwACgD+//n//P/+//7//P8BABQAGAAEAPv/CQAVAAkA+f/0//3/DgASAAAA9f/2//j/9v/6//r/+P/9/wAA/P/9/wAA/f8BABUAGgAHAPn/+v/7//j/+v/9//z//P/9//3///8AAP3/AwAUABgACgD6//b/+v/9//r/+f8EAA4AAwD6//3//v/7/wMADgADAAAACgAAAPH//v8NAAIA9v/4//r/+P/9//3/+f/+////+v8EABIABgD3/wAADwAUABUADgAAAPX/9v/2//j/+v/7//f/AQAQABUABgD3//X/+//5//j//f/+//n//f8IAAwAAgD7//j//P/9//r///8NABkADQD7//b/+//4//j/BAALAAAA9f/3//v/+v/8//3/+v/7////+//8/wcADQAEAAIACQADAPj/+P/7//r/AQAOAAMA8v/5/wsABADy//f/BgAGAPr/9v/7//z/+v/8/wIADwAUAAYA9//0//n/+v/5//r/+////wsAFgAPAP//9f/4//z/+P/2/wAACQAGAPz/9//7//v/+f/8////+//8/wgAFgASAAAA9v/6/wYAEAASAAwAAADy//T/AwAFAPX/8v8CAAYA+v/v//L/9f/x//H/+v8DAAEA9v/x//f/+v/1//f/BAARABAAAQD0//P/+f/5//b/+v/+//j/+P8GAAsA+//z/wMACQD///j/+//8//z/AAD9//3/BwANAAMA/P/9/wEACgAPAAIA+f8AAAMA/v8AAAMA/v8BAA8AEwAFAAAAAAD//wEAAgABAAMAAwAFABQAHwASAAIA/////wMAEAAQAAIA/v8DAAMAAgAEAAQAAQAEAAUAAwAFAAcAAgABAAQAAwABAAMABwAEAAUABwAGAAIABAASABgACQAAAA0AGQALAAEAAwADAAAACwAZAA4AAAADABIADwABAP3/CQAaABMAAAD5//3/+v/5//3/+v/5/wYADwADAAMAEwAUAAIA+f/6//n/+v/7//v/BAAVABUAAgD2//j//P/6//n//v8JAA0AAAD5//3//v/9/wcADwADAPj//P8BAAoAGAAUAP//9f/6//r/9//7//v/+/8EAAwAAAD1//n//f/6//v////8//v/AgAMAAYA+//4//z//P/6//3/BwATABIAAgD0//X/+v/4//f/AAAHAAcABQAHAAUA/f/2/wAAEAAPAP7/8//2//b/8//2//j/9v/5//n/+f8BAAsAAgD1//n////7//v////+/wIAFAAWAAQA+P/5//r/+//+/////v/+/////f/6////CQAMAP//9/8DABMADwAAAPf/9P/4//v/+f/6//3/+//8/wkAFgARAAAA9v/8/wsAFAAJAPv/9//4//j/+P/5//j/+v/7//v/+v/6//n/AQAOAAoA/P/9/wkACQD9//f/+//9//r/+/8DAAsABQD7//r//v/9//7/AQD+/wEAEwAZAAcA+v/6//z/+v/8//3//P/7//3//P8AAA8AGQANAPv/+P/9//v/+/////v/+/8JAA4A///4/////f/+/woADAACAAUACgD///X/+//+//n/+/8FAAsABwD9//r/AAD+//j/AgARAAgAAgAKAAkA/P/4//v/+v/7/////P/6//7/AAD+/wIADQASAAcA//8HABoAFwAGAP7//P/9/wEA///+/wkAEgAFAPv///8AAP//AAAAAAAACwAbABYABgD///z//f8AAAAAAAABAAEAAAAAAAIAAAAAAAIA/v8BABAAEQACAP7/AAABAAEAAwAAAAMAEQARAAcADAAQAAIA+f8BAAQA/P///wwAEgAHAP7//f8AAAAA/f8AAA0ADQAAAPv///8AAP////8FABEAFQAHAPn/9v/7//r/+f/9/wAA/////wEAAQABAAoAGAAUAAIA+v/8//3//P/+/////////wAA/v///wAA///9/wIAEgAWAAoA/f/3//n//f/8//v//f/9//v/+//+//3//f///////f8DABIAFAAEAPn/+P/5//n/+f/7//r/+//8//r/+//8//z/+v/9/wcAEgAMAPz/8//2//j/9v/2//n/+P/2//j/+P/3//j/+f/4//j/+v/4//X/AAAJAAIA+P/2//n/9//3//v/+//6//3/+f/1////CgAEAPj/9//5//b//f8HAAUA+v/0//j//v8JABIABgDy//H/AAAFAPz/9f/0//n/BAAQAAoA+//0//T/9/8BAA8ACwD8//P/8v/5/wIABgD+//X/9P/7/wUAEAARAAkAAQD0/+//9f/6//X/9/8FAAsA/f/0/wAACgAAAPT/+P/7//b///8OAAQA8//9/w0AAwD2//n/+v/4//3/AAD6//z/AgD///n/AQALAAkAAAD7/wEAFQAVAAEA/f8IAAUA9f/2//7/+v/5/wEAAAD2/wEADwAJAAAACAATAAkA+//2//b/+f8FAAgA+//y//v//v/4//z/CAAMAAMA/P/7//3//f/6/wAACwAKAAAA+v/8//z/AAAJAAoAAAD5//z////9//7/AQD///3/BAAUABUAAwD3//f/+f/3//f/+f/5//r/+//9/wIADAAJAP7/+P/+/wAA/P/8/wEA///9/wAAAQD8////DAAOAAEA/f////z//f8IAAsAAgD8//j//f8KAAsA+//4/wgADAAAAPr/+v/+/wYACQD///f/+/8AAAkAEwAIAPf/9v/7//j/+P/8//z//P///wEADAAXAAkA9f/6/wgABQD8//j/9f/0//r/+//3//r//P/6//v////9//3/AAD//wIAEQAVAAUA//8EAAMA+P/z//n/+//7//3//P/9//3/+//7//3//P/7//7/AAD+/wIAEAAXAAsA/P/4//v/+v/5//z//f/7//3/AAD9//z///////v//v8AAP3//P8AAAAA//8HAA0AAAD0//j//P/2//X///8FAAMA+//1//b/AAAIAAAA9P/6/wcABAD5//j//P/6//n//f/9//r//f/+//r///8KAAkA+//5/wUACQD+//b/+v/8//n/AQAPABAAAAD0//T/9//3//z//////wQAEAAMAP//AAAPAA0AAAD9/wEAAAACAA0ADwACAPz/AQADAP//AQAKAA4ACQABAAAAAQADAAIAAgADAAMAAwAQABoAFAACAP7/AAACAAAAAQACAAIAAgAJABEADQACAP7/AgADAAAAAgAQABQACAAAAAIABQACAAIACQASAA4ABAAAAAMABgABAAIAEAAWAAoAAgAJABEACQAAAAAAAgABAAEAAQAAAP////////////8AAAEABgAPAAkA/v/8/wAA/P8AABAAFgAJAP//+v/5/wAACwAHAPz/+v/9//7//v/+//3/AgAMAAkAAAD8//3/BgAOAAMA+P8AAAsAAwAAAAgAAgD1//f//f/5//n//P/6/wAADQAEAPb/+f8AAPr/+v////z/+v/+//z/+v8DAAsABAD9//r//P8FAAsAAQAAABAAEQAAAPj/+v/4//b/+v/5//b/+f/7//r//P/8//v/BQAOAAAA9f8AAA0AAAD0/wAACAADAPv/+f/7//z/+//7//3//v/9//z/AwARABMABQD4//b/+v/6//r//P/8//z//f/+/////f/8/wMADQAFAPr/+/////v/AAAMAAcA+//8//7/+v8AAAwACAD+//v//v8DAAsABgD7//r//f/8//z//f/9/wMADQAGAPr/+/8AAAMAEAAQAP3/8//6//j/9P8AAAkAAgD6//r//f/+//3/+//+/wUACgAHAAAA+P///woACgAAAPv//f/8//3/BQAQABAAAwD3//f//f/7//z/CgAVAAgA/f8DAA8ACQD8//X/9v/4//n//P/6//v/AgAJAAEA+P/5//z/+/8BAAsABgD7//v/AAD9//r/AQAMABQAEQADAPr/+//9//z/+//+////////////BQATABMABAD8//3/AAAGABAAFQASAAgAAAD4//j/AAAIAAkAAAD5//7/BQAIAAMA/f/6//7/AAD//wAACwAWABIABQD+//3/AAAAAP3/AAAKAAoAAAD5//3/AAD9//3/BAAMAAYA/f8AAA8AGAAPAAEA/v////7/AAAIAA4ABgD/////AQAAAP3/AwANAAwAAgD9/wAABwALAAcAAAD9/wAAAAD/////CgAWABMAAwD6//v//v/9//r///8IAAoAAAD4//z/BQAKAAQA/v/5//v//P/4//n/AwAJAAIA+v/9/wEAAAD//wAA/////////v/+/wQAEAATAAcA+v/6/wYACQD9//f/AAAHAP//9//4//n/+f/7//r/+v/8//z/+/8EABAADQD///j/+P/5/wAADAAKAP3/9f/2//b/9//5//f/9f/+/wYAAAD2//f/AwALAAUA+f/w//P/9f/y//L/9v/0//L//v8HAAEA9//5/wQADgAKAPv/8////wUA///9/wMA/v/w//L/9//z//j/CAANAAAA9//1//b/9v/0//b///8FAAAA9v/z//n/AQAFAPz/9P/3//r/9////w4ADQD+//X/9f/3//j/+f/6//z//P/7//7/AAD7//z/BgAKAAIA+//6/wAABwAIAAAA+v/9//7/+//8//7//v///wAAAAAAAAEAAAAAAAsAFQAPAAAA+v/7//3//f/8//7/BwARAA0AAAD4//7/CwAQAAMA+/8AAAMA+f/y//n//f/5//v////9//v//v/+//z//v////7/AAABAP7/AAAIAAsAAgD7//v/AAD///3/AQANABIACQD+//n/+//9//v//P8AAP7//f8EAA0ABgD7//v/AAD9//r/AAAJABIADwAAAPf/+//+//z//P/+//z//f8BAP7//P8AAP7/+/8DAAwAAwD4////CQAGAPz/+P/9//7/+//+/wgACQAAAPn/+v8AAAcAEQAMAP7/9v/4//r/+v/7//r//P////3//f8AAP7//v8HAAsA///5/wQACwAAAPf//v8LAA4ABAD7//j/+v/7//z//f/8//z//v////7//f/9/wEACQAGAP3/+P/+/wUACAACAPr/+P//////+P/+/wkABwD5//r/BwAJAPz/9v/7//v/+P/7//3/+v/7//7//f/8///////+/wAAAAD8//7/BgAJAAMA+//4/wAACAAEAPv/+f/+//3/+v/8//z/+f/5/wIADgAPAAIA+P/3//r//P/8//v/+v/7//v//P/+//z//P8DAAsABAD7//z//v/6//j/+v/4//j/+//6//j/+//8//n/+/////z/+/////z/+/8EAAwAAwD6//r/+//6//z//f/8//3/AAAAAP7///8AAP///v8AAAAAAAABAAEAAAD//wAAAAD//wAAAAD//wMADgALAAAA//8DAAAAAQAMAAwAAAD9/wEAAAAAAAIAAAD+/wIAAgD9/wEADAANAAQAAQACAAMAAwADAAMAAwADAAQABgAFAAQACwATAA8ABgADAAMACQAUABgADQABAAAAAgACAAIAAgAJABQAFwALAAAAAAACAAIAAwAFAAUAAwAEAAQAAgAFABAAEQAIAAEAAwAMABIADQAEAAAAAQABAAEAAQABAAYAEQAXAA0A///9/wAA//8AAAoADgACAPz/AAABAAAAAAAAAAAAAQABAAEAAQAIABMAEwAEAPr/+v/8//j/+/8IABIACgAAAPv//P////3/+/8AAAoACAD+//v//v/+//z//v/9//z//f/9/wAACwASAAkA/P/4//v//f/6//z/BAAKAAUA+//5//3//f/7//3//v/8//3/AAD///z//v8FAAoAAQD5/wAAEAAPAAEAAAAFAAEA+P/2//n/+P/+/wYABAD7//n//f/8//v//f/8//r//f////z/AAAIAAcA/f/3//r/+f/5/wMAEQAMAP7/+f/5//f/AAANAAoA/v/4//f/9/8AAAgA///1//n/+f/4/wIACQAAAAAADAANAAAA+P/5//j/9////wUABAD8//f//P////z//P/+//z//P/9//z//v8HAAkA///5//3//v/7//z////+////AAD/////BwAQAA4AAQD6//v//P/7//v//f/8//3///8AAAAAAAD///7//v/+//7//f/+/wcAEgAKAP3/+f/9//z//v8AAP7//P///////f8AAAAA/v8AAAEA/f8AAAoACgACAAQACAAAAPr//v////3/BQASAA8AAAD5//z//f/5////CQAIAP7/+f/+/////v/+//////8AAAAA/v/9/wAABQAKAAYAAAD9/wMADAALAAIA//8AAAIAAAAAAAEAAQABAAEAAgADAAMAAAACAA0ADwADAP//AgADAAIADAAWABIAAgD8//z//f/+//z//P///////f8AAAIAAAAAAAkADAADAP7/AAAAAAIACgAPAAgAAAAAAAUADAATABYAEAAFAP7//P/9//7////////////+/wYAEwAPAAIAAgAJAAQA/P/7/wAABgAPAA4AAQD6//r///8DAAUAAgACAAUAAAD4//r////8//v///////3///////7//v/+////AAD/////CgATAAsA///7//v/+v/9//7/+//6//r/+v/8//z/+P/8/wUABQD8//r//v/+//7///8AAP7//v/+//z//f/9/wAACwARAAUA+v/5//r/+v/7//v/+v/7//v/+f/5//r/+f/6//z/+v/5////BAADAP3/9//3/wAABAD///j/9f/3//n/+v/7//r/+//9//z/+/8AAAcABwD9//b//P8CAAQAAQD8//f/+/8EAAsACgAAAPb/9/8GAA4ABQD9//n/9v/7/wMAAwD6//f/+v/6//f/9//3//b/9f/3//n/+v/6/wAABgAEAPv/+P/7//v/+v/8//z/+/8AAAYABQD+//n//P////3//v8AAP7///8HAAsAAQD7//v//v8EABAADQD+//j//v/7//j/AQAJAAEA+//8//7//P/9//7//f/9//7//P/9/wAAAAD+/wUADAAEAP3///8AAP7/AgALAAcA/v/6/wAABgAJAAIA/P/8/////v/+//3//P/+/////P/8//7//f/8/wAAAAD+/wAAAAD+////AAD+////CAALAAIAAAAAAP3//f8FAAsAAwD9//3////+//7//v/9//3/AQAIAAYA///6////BAAHAAQA/P/3//7/CAAHAP7/+f8BAAkAAQD5//v//v/8//z////+//z////+//z//f////3///8AAAAA/v8EAAoABwAAAPz//v/+//3//v8AAP///v///wAA/v/8//7////+//7//f/+/wEAAQD//wEACAAJAAIA/f/9//////////7//v///wAA/v8AAAUACQAEAP3/+v/9//7//f/9/wAAAAD6//z/BQAIAAAA+//8////BgAPAAoA/v/4//v//f/7//3//f/8//7////8//7/AQD+//3////+//v//v8AAPz/+/8DAAgAAQD7//v//P/9//3//v8EAA8ACwD9//f/+//6//n//P/8//v/AQAGAAEA+P/2//z/AwAEAPz/+P8BAAYA///3//j/9//1//f/+P/3//f/+v/7//v/+//7//r/+////wYADgAGAPr/9v/6//n/+f8CAA4ADAABAPj/9//6/wAACQAMAAEA9f/2//r/9//5//3/+v/8/wkAEAAFAPz/+v/5//7/BwAGAP3/+/8AAP///f8AAAAA/v8AAAAA//8AAAMAAgAAAAMAAwABAAMAAwAAAAMADQAMAAIAAAADAAQAAQAAAAIAAgABAAEABAAKAAoAAwAAAAMABgADAAMADQAQAAcAAgADAAQABAAFAAYAAwADAAUABgAGAAUABgARABoAEwAFAAEAAwADAAMABQAEAAUABgAGAAYABwAGAAIABAAFAAIAAwAMABQAFgAUAAwAAAD+/wcADQACAPz/AgAMAAUA/f/+/wAA/v8AAAIAAAAAAAEAAAD+/wQADAAIAAEAAAAAAAAAAAAAAAAAAAAAAAkADgAFAP//AAAAAP7///////7/AwAIAAAA+f///////f//////+//+/wAA/v///wAA/f8AAAgACAAAAPz//P8AAAcABgD9//v//v/8//z////+//z//v/+//3//v/+//3//v////7//v////7/////////BAALAAQA/P/9/////f/+/////v/+//3//v8EAAcAAAD5//z//f/+/wQABwAAAPv//P/8//z//v/9//3/AwALAA4ACwABAPj/9v/3//f/+f/8//v//f8AAP3/+v/8//z/+//9//7/+/8AAAkACAD+//v///8AAP//AAAAAAAACAAQAAsA/v/5//z//P/6//z//f/8/wAAAAD/////AAAAAP//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAP//AQABAAAAAAAAAP//AAABAAAAAAABAAAA//8BAAEA/v8CAAwACQD/////BwAPAAwA///2//7/BQAAAPn/9//4//r//P/8//3/AAD///3/AgAJAAMA/P/8/wAA/////wAAAAD///7/AAAAAP7/AAACAAEAAAABAAIAAAABAAgADAAEAP7///8BAAAAAAAAAAEAAQADAAMAAQAAAAQADAAUABAAAQD8/wQACwAEAP7///8AAAAAAQABAAAAAQACAAEAAgAEAAIAAQACAAEAAAACAAEAAAAAAAUACgAIAAAA/f8AAAEA/v8AAAgABwAAAPv//P/+/wAAAAAAAAQABQACAAYAEAAPAAQAAQADAAIAAwADAAEABQAMAAsAAQAAAAEAAQAAAAAAAQABAAEAAgACAAEAAQACAAEA//8AAAMAAAD//wUADAAHAP////8AAAAA/////wAAAAAAAAAAAAD//wAAAAD/////////////////////AAAAAP////////////////7//v/+//3//v8AAP///P8AAAcABQD///v//f8BAAUAAAD4//X/+P/4//f/+P/6//z//P/9////AAD+//v/AAAIAAMA+//7/////f/+/wgADAABAPn/+P/4//f/+f/6//j/+P/6//n/9//4//j/+P/7//z/+v/+/wUABAD8//r/AgAFAP//+f/7//3/+//7//3//v/9//7/AAD///7/AAAAAP7///8AAP////8AAAAAAAAAAAAA/v8BAAgABQD9//z////+//3///////z//f////////8AAP7//P/9//3/+//7//7//v/+/wAAAAD//wEACAAGAAAA/f/+//7//v////7//v///wAA//8AAAAA/////wAAAAAAAAAAAAD9/wAABwAJAAIA/v///////v///wAAAAAAAAAAAAD//wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHAA8ADQACAPz//f/+//7///8AAP///v/+//7//v/+//7//f/9////AAAAAAAAAAAAAAAAAAAAAP//AQAIAAcAAAD9//7////+//7////9//7/AAAAAAAABQAPAA0AAAD5//z//v/8/wAACAANAAUA/P/5//v//P/8//z//v/9//z//P/9//7///////7//v///////////wAA/v8AAAMACAAFAP//+////wQABgABAP3//P/+//7//f/+/////f/8//7//v/9//3///////z//f/+//3//v8GABEACwAAAPr//P/+//3////////////+//z//f8AAP///f8AAAAA/f/8/wIACAAFAP7/+//9/////P/8/////v/7//7/AAD9//3/BAAIAAAA+v/9//3//P8CAAgAAQD7//v//P/9/////f/6/wAABwABAPf/+/8IAAwAAgD7//f/+P/6//v/+//7//z//v/+//z//v8FAAgAAQD5//n/+//4//f/9//2//b/9v/0//b///8CAP7/+P/6//z/+v/6//r/+/8AAAYAAgD6//r//v/9//3///8AAP7///////7/AQAKAA0ABQD9//r//P/8//z//P/9//3//f/+//7///8AAAAAAAAAAAEAAgAAAAAAAAABAAMAAwADAAMAAwADAAMACgAUABIABgAAAAAACAARAA0AAQD8/wAAAAD//wUADAAGAAAAAAABAAAABQAMAAcAAAAAAAIAAAADAAsABgD+//7/AAD9/wEACwAJAAAAAAAEAAQAAgAEAAYABAAGAAgABgAGAAgABwAHAAkACQAIAAgACQAIAAcABgAEAAMABAAEAAMABAAEAAIAAgAEAAQAAwAEAAUAAwADAAUABQABAAMACgANAAcAAAAAAAMAAwAAAAUADQALAAEAAAACAAEAAwAKAAsAAgAAAAAAAQAAAAAAAQAAAAEAAgAAAAAAAAAAAAEACQAKAAEA/v8AAAAA//8AAAAA/f/8//7//P/7/wAAAAD8//7/AAD+//3/BQANAA0ACgAEAPv/9v8AAAUA///4//j/+//7//v/+//7//3//v/9//7////+////AAD///3//v/+//7//v///wAABgAGAP//+v/+//7//f8EAA4ACAD+//v//f/7//z//v/9//3////+//z//f/+//z//f///////v8AAAAA/v///wAA/////wAAAAD+/////v/8//z//f/9//7////+//7/AAAAAP//AAAAAP////8AAP7///8GAAkAAQD9//7//P/+/wUACAAAAPv//f8AAAAAAAD+/wAABgAIAAAA+//9/////f/+/wAAAAAAAAAA/v///wAA/v///wYACgABAPv//v8AAP7///8AAAAA/v///////v///wAAAAAAAAAAAAAAAAAA/////wAAAAD//wAAAAD///3/AAAAAP///v8AAP7//f///////v///wAAAAAFAA8ADQADAP///v/9//3/AAD///7/AAAAAAAABAAJAAQA/v/9/wAAAAAAAAAAAAAHAA0ABwAAAP//AQAAAAAAAwADAAEAAwAEAAEAAQAEAAMAAgAEAAQAAQADAAYABAAAAAMABAACAAIAAgABAAAAAAAAAP//AAAAAAAAAAAAAAYACQADAP7//v8BAAEAAAADAAQAAgADAAYABgADAAMAAwABAAEAAwABAAAAAQACAAEAAwAEAAQAAwADAAEAAgADAAIAAQAGAA0ACQAAAP//AQACAAEAAgADAAIAAAAAAAAAAAAAAAIAAQABAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAD/////AAAAAP//AAAAAP////8AAAAA//8AAAAA/v8AAAUABwABAP3//P/+//7//f/9//3//f/+//3//P/9//7//v/9//3//v/+//3/+//9/wIABQD///f/+P/8//n/9P/2//j/9v/3//3/AQABAP7/+v/7//3/+//5//7/BgAIAAAA+P/2//b/9//5//r/+v/7//z//P/8//3//f/8//z//f/9//7///////7/////////AAAAAP7/AAAGAAUA/v/6//3////+//3//v///////v///wAAAAD/////AAD///7///////7//v/+////AAAAAAAAAwAIAAYAAAD+/wAAAAAAAAAAAAAAAAAAAwABAP//AAAAAPz///8FAAUA///9//7//v///wAAAAD+/wAAAAD+////BAAIAAEA/P/9/wAA/////wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP////8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAP///v/+//7//P/9//7//v/+/wAAAAAAAAAAAAD+/wAABgAIAAAA/f///wAAAAAAAAAAAAAAAAAAAAAAAAAAAAD//wAAAAD//wAAAAD+/wAABQAIAAEA+//9/wAA/f/7/wAABgADAP7//P/9//7//v/+////AAAAAAAA//8AAAUADQAJAP//+v/8//7//f/9//3//f/+/////v/+/////v////7//f/9/////v/8//z//P/8//3//v/9//3//v///wAAAAD8////BgAGAP///P///wAA/v/+//7//v/////////////////+//7//v////////8CAAcAAwD9//z//v/9//z//f/+/////v/9//3//f/9//3//f/8//3//v/+//7//v////7//v///////v/9/wAABgAGAAAA/P/9//z/+v/7//v/+v/6//n/+f/6//v/+v/6//r/+v/6//z/+//5//v/+//5//r/+//5//r//f/9//z//v8AAAAAAAD/////AAAAAP//AAABAAEAAAAAAP///v8AAAAAAAAAAAEAAAAAAAEAAQABAAIAAgABAAIAAwADAAMAAwACAAIAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAUABAADAAgADQAJAAMAAgAEAAMAAwADAAQAAwADAAQAAwADAAIAAgACAAMAAgACAAUADAALAAIAAQAEAAUAAwADAAQABAADAAMAAgACAAMAAwAEAAYACAAKAAsACQAIAAgACAAFAAUABwAFAAQABgAFAAMABQAFAAIABgAOAAoAAgABAAMAAgACAAIAAgADAAQABAABAAIAAwADAAMAAwADAAMAAwACAAIAAgACAAIAAgADAAIAAgADAAEAAAAEAAsACgABAAAAAgABAAAAAAACAAEAAAACAAEAAAAAAAAAAAABAAAAAAABAAEAAAAAAAEAAAABAAEAAAAAAAAA///9/////f/7/wAABgABAPz//f8AAP3/+//9//3//v////7//f///////v///////v////////8AAAAAAAD////////9//7///////7//v/+//7///8AAP////8AAAAAAAAAAAAAAAAAAAAAAAAAAAAA//////////8AAP////8AAAAA/v///wAA///9///////9//3/AwAGAAEA/f/9/////v/9//7////+//7//v/+//7///8AAP////8AAAAA///+////AAAAAAAAAAAAAAAA///+//7//v///wAAAAD/////AAAAAAAAAAAAAAAAAAAAAAAAAAD///////////////////////8AAAAA//8AAAAAAAAAAAAA/////wAAAAD//wAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAA//8AAAEAAQAAAAAA/v///wAAAAAAAAAAAAD///7/AAAAAAAAAAAAAAAA/v///wAAAQACAAIAAgADAAQABAADAAMABAAEAAQABAAEAAIAAgACAAMAAwAEAAQAAwADAAMAAwADAAQABAADAAIAAgADAAIAAgACAAAAAAAAAAAAAAAAAAEAAAAAAAEAAAAAAAAAAQACAAMAAwAEAAUABgAGAAYABQAEAAQABAAFAAUABAAEAAMABAAFAAMAAgACAAIAAQABAAAAAAAAAAAAAAAAAP////8AAAEAAAAAAAEAAwABAAAAAQABAAEAAgACAAEAAQABAAEAAAAAAAAAAAABAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//////////////////////////////////////7//////////v/+//3//f/9//7//v/9//3//v/9//z//P/8//z//P/9//3/+//7//v/+//6//z//P/7//v//P/7//r/+f/5//n/+P/3//f/+P/3//b/9//5//z/AAAAAP7//f//////////////AAAAAAAAAAAAAAAAAAAAAAAAAAD//wAAAAD+////AAAAAAAAAAAAAAAAAAAAAP//AAAAAP////8AAP///////////////wAAAAD//wAAAAAAAAAAAAABAAAAAAAAAAEAAAAAAAAAAAAAAAEAAQABAAEAAQAAAAAAAQAAAAAAAAAAAAAAAQABAAEAAgADAAEAAAAAAAAA/////////v///wAA//8AAAAAAAD+////AAD//wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD//wAAAAD//wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAP7///8AAAAA//8AAAAAAAAAAAAA/v/9//7//v/9//7/////////AAAAAP//AAAAAAAA//8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//8AAAAAAAD//////v///wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/////////////wAAAAAAAP///////wAAAAD//wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+// ── DRUMS AudioWorklet ("gur-drums") — main-thread glue ─────────────────────
+// Modes 1+ of KICK / SNARE / HATS render in DRUM_WORKLET_SRC (a per-sample port
+// of JUCE KickVoice / SnareVoice / HatsVoice) so every knob is live at trigger
+// time. Mode 0 (WAVE) stays on the legacy node graph, SAMPLE modes stay on the
+// pre-rendered buffer path, and the pre-rendered path is also the fallback for
+// browsers without AudioWorklet or for the window before the module loads.
+// One node per (drum, output bus); outputs 0/1/2 = dry / reverb send / delay
+// send, wired to the bus's local FX return exactly like mkRvb / mkDly.
+// Trigger = one postMessage per hit carrying the scheduled AudioContext time;
+// the processor fires it at the exact sample offset (no main-thread work per
+// hit beyond building that message).
+let drumWorkletReady=false, drumWorkletTried=false;
+// HUMANIZE per drum (JUCE kickHumanize / snareHumanize / hatsHumanize): 0 =
+// noise re-seeded per hit so hits are bit-identical; 1 = free-running noise.
+const drumHumanize={kick:0,snare:0,hats:0};
+let _rom909=null;            // {ch:Float32Array, oh:Float32Array, rate} once decoded
+const _drumNodes=new WeakMap(); // dst bus -> {kick,snare,hats}
+const _drumNodeList=[];
+function ensureDrumWorklet(){
+  if(drumWorkletTried||!ctx||!ctx.audioWorklet)return;
+  drumWorkletTried=true;
+  // data: URL first (blob: worklets are blocked on opaque origins - see ensureLeadWorklet).
+  const load=(url)=>ctx.audioWorklet.addModule(url).then(()=>{drumWorkletReady=true;});
+  try{
+    load('data:application/javascript;base64,'+btoa(unescape(encodeURIComponent(DRUM_WORKLET_SRC)))).catch(()=>{
+      try{ load(URL.createObjectURL(new Blob([DRUM_WORKLET_SRC],{type:'application/javascript'}))).catch(e=>console.warn('drum worklet failed',e)); }
+      catch(e){ console.warn('drum worklet blob error',e); }
+    });
+  }catch(e){console.warn('drum worklet load error',e);}
+}
+function _drumNode(kind,dst){
+  if(!drumWorkletReady||!ctx||!dst)return null;
+  let rec=_drumNodes.get(dst); if(!rec){rec={};_drumNodes.set(dst,rec);}
+  let node=rec[kind];
+  if(!node){
+    try{ node=new AudioWorkletNode(ctx,'gur-drums',{numberOfInputs:0,numberOfOutputs:3,outputChannelCount:[2,2,2],processorOptions:{kind}}); }
+    catch(e){ console.warn('gur-drums node failed',e); return null; }
+    node._kind=kind; node._fx=null;
+    node.connect(dst,0,0);
+    rec[kind]=node; _drumNodeList.push(node);
+    if(kind==='hats'&&_rom909)node.port.postMessage({t:'rom',ch:_rom909.ch,oh:_rom909.oh,rate:_rom909.rate});
+  }
+  // (Re)wire the send outputs to the bus's local FX return - it is rebuilt when a
+  // deck bus is torn down, so compare the live return object on every trigger.
+  const fx=getLocalFxReturn(dst);
+  if(node._fx!==fx){
+    try{node.disconnect(1);}catch(e){} try{node.disconnect(2);}catch(e){}
+    try{node.connect(fx.rvbIn,1,0);node.connect(fx.dlyIn,2,0);}catch(e){}
+    node._fx=fx;
+  }
+  return node;
+}
+// Fade every drum voice out (10 ms) - the worklet equivalent of killVoiceGroup on STOP.
+function drumStopAll(){ _drumNodeList.forEach(n=>{try{n.port.postMessage({t:'stop',sec:0.01});}catch(e){}}); }
+// Decode a base64 WAV through the AudioContext (resampled to ctx.sampleRate).
+async function decodeB64Wav(b64){
+  const bin=atob(b64);const arr=new Uint8Array(bin.length);
+  for(let i=0;i<bin.length;i++)arr[i]=bin.charCodeAt(i);
+  return await new Promise((res,rej)=>{ try{ const p=ctx.decodeAudioData(arr.buffer,res,rej); if(p&&p.then)p.then(res,rej); }catch(e){rej(e);} });
+}
+// Worklet trigger paths. Return false when no node is available so the caller
+// falls back to the pre-rendered buffer path (demo must never go silent).
+function trigKickWk(t,outBus,vel,deg,acc,cut){
+  if(!ready||P.kickAmp<=.001)return true;
+  const node=_drumNode('kick',outBus||chBusses[0]); if(!node)return false;
+  node.port.postMessage({t:'n',when:t,vel,deg:deg|0,acc:acc?1:0,cut:cut|0,p:{m:kickMode,pitch:P.kickPitch,sub:P.kickSub,click:P.kickClick,decay:P.kickPunch,drive:P.kickDrive,eqF:P.kickEqF,eqA:P.kickEqA,amp:P.kickAmp,hum:drumHumanize.kick,rvb:P.kickReverb}});
+  return true;
+}
+function trigSnareWk(t,outBus,vel,deg,acc,cut){
+  if(!ready||P.snareAmp<=.001)return true;
+  const node=_drumNode('snare',outBus||chBusses[1]); if(!node)return false;
+  node.port.postMessage({t:'n',when:t,vel,deg:deg|0,acc:acc?1:0,cut:cut|0,p:{m:snareMode,body:P.snareBody,tune:P.snareTune||0,decay:P.snareDecay,drive:P.snareDrive,eqF:P.snrEqF,eqA:P.snrEqA,amp:P.snareAmp,hum:drumHumanize.snare,rvb:P.snareReverb}});
+  return true;
+}
+function trigHatWk(t,outBus,vel,deg,isOpen,cut){
+  if(!ready||P.hatsAmp<=.001)return true;
+  const node=_drumNode('hats',outBus||chBusses[2]); if(!node)return false;
+  // Sends follow JUCE: every hit (closed too) sends VERB/DLY at the knob value.
+  node.port.postMessage({t:'n',when:t,vel,deg:deg|0,acc:isOpen?1:0,cut:cut|0,p:{m:hatsMode,tone:P.hatTone,spec:P.hatSpec,eqF:P.hatEqF,eqA:P.hatEqA,atk:P.hatAtk,decC:P.hatDecC,decO:P.hatDecO,crush:P.hatCrush,amp:P.hatsAmp,wid:P.hatWid,pan:P.hatPan,hum:drumHumanize.hats,rvb:P.hatVerb,dly:P.hatDly}});
+  return true;
+}
+
 // ── Drum sources — append-only IDs identical to JUCE (Parameters.h). The mode
 // integer stored per pattern IS the JUCE id, so values stay stable across builds.
 // id 0 = WAVE = the live-synth path (full knob control); every other id plays a
@@ -1509,7 +2274,7 @@ function drumSoundLabel(chId,id){const t=DRUM_SOUNDS[chId];for(const r of t)if(r
 function validDrumId(chId,m){const t=DRUM_SOUNDS[chId];if(t.some(r=>r[0]===m))return m;if(chId==='kick'&&m===5)return 4;return 0;}
 function migrateDrumModes(){kickMode=validDrumId('kick',kickMode);snareMode=validDrumId('snare',snareMode);hatsMode=validDrumId('hats',hatsMode);}
 // Buffers keyed by JUCE id (sparse). id 0 (WAVE) stays live-synth → no buffer.
-const drumSamples={kick:[],snare:[],hats:[]};
+const drumSamples={kick:[],snare:[],hats:[],hatsOpen:[]}; // hatsOpen: separate OPEN one-shot (909 ROM)
  
 const MELODIC=new Set(['bass','chord','arp','pad','lead']);
 const OCT_KEYS={bass:'bassOct',chord:'chordOct',arp:'arpOct',pad:'padOct',lead:'leadOct'};
@@ -1796,10 +2561,10 @@ async function generateDrumSamples(){
         const mg=off.createGain();mg.gain.setValueAtTime(P.ef*2.6,0);mg.gain.exponentialRampToValueAtTime(1,0.045);
         m.connect(mg);mg.connect(body.frequency);m.start(0);m.stop(P.dur+0.03);}
       if((P.subPeak||0)>0){const sf=P.subFreq||Math.max(27,P.ef*0.5),s=off.createOscillator();s.type='sine';s.frequency.value=sf;
-        const sd=P.dur*(P.subDec||1.3),se=off.createGain();se.gain.setValueAtTime(0,0);se.gain.linearRampToValueAtTime(P.subPeak,0.012);se.gain.exponentialRampToValueAtTime(0.0001,sd);
+        const sd=P.dur*(P.subDec||1.5),se=off.createGain();se.gain.setValueAtTime(0,0);se.gain.linearRampToValueAtTime(P.subPeak,0.012);se.gain.exponentialRampToValueAtTime(0.0001,sd);
         s.connect(se);se.connect(out);s.start(0);s.stop(sd+0.03);}
       if((P.clickAmt||0)>0){const cs=off.createBufferSource();cs.buffer=mkNoise(off,Math.max((P.clickDec||0.012)*1.5,0.01),3);
-        const hp=off.createBiquadFilter();hp.type='highpass';hp.frequency.value=2000;
+        const hp=off.createBiquadFilter();if(P.clickLp){hp.type='lowpass';hp.frequency.value=P.clickLp;}else{hp.type='highpass';hp.frequency.value=2000;}
         const cg=off.createGain();cg.gain.setValueAtTime(P.clickAmt,0);cg.gain.exponentialRampToValueAtTime(0.0001,P.clickDec||0.012);
         cs.connect(hp);hp.connect(cg);cg.connect(out);cs.start(0);}
       if(P.rumbleGain){const rs=off.createBufferSource();rs.buffer=mkNoise(off,tail,0);
@@ -1849,8 +2614,9 @@ async function generateDrumSamples(){
       const peak=P.peak||0.8,atk=P.atk||0.002;
       const env=off.createGain();env.gain.setValueAtTime(0,0);env.gain.linearRampToValueAtTime(peak,atk);env.gain.exponentialRampToValueAtTime(0.0001,P.dur);env.connect(filt);
       if((P.metalGain||0)>0&&!P.fm){
-        const bank=[320,485,660,800,1035,1370];
-        bank.forEach(f=>{const o=off.createOscillator();o.type='square';o.frequency.value=f*(P.bankMul||1);const g=off.createGain();g.gain.value=0.13*P.metalGain;o.connect(g);g.connect(env);o.start(0);o.stop(P.dur+0.02);});
+        const bank=P.bank||[320,485,660,800,1035,1370];
+        let bankIn=env; if(P.bankBp){bankIn=off.createBiquadFilter();bankIn.type='bandpass';bankIn.frequency.value=P.bankBp;bankIn.Q.value=1.5;bankIn.connect(env);}
+        bank.forEach(f=>{const o=off.createOscillator();o.type='square';o.frequency.value=f*(P.bankMul||1);const g=off.createGain();g.gain.value=0.13*P.metalGain;o.connect(g);g.connect(bankIn);o.start(0);o.stop(P.dur+0.02);});
       }
       if(P.fm){
         P.fmBases.forEach(base=>{const car=off.createOscillator();car.type='sine';car.frequency.value=base;
@@ -1871,34 +2637,34 @@ async function generateDrumSamples(){
 
   // ── KICK sources (id-keyed) ──
   drumSamples.kick[1] =await renderKick({sf:124.8,ef:48,glide1:0.018,bodyAtk:0.004,clickAmt:0.05,clickDec:0.012,subPeak:0.5,subFreq:27,subDec:1.2,dur:0.64,drive:0.7});
-  drumSamples.kick[2] =await renderKick({sf:202.8,mid:68.6,ef:52,glide1:0.009,glide2:0.048,bodyAtk:0.0012,clickAmt:0.76,clickDec:0.016,subPeak:0.4,subFreq:27,subDec:1.1,dur:0.32,drive:1.2});
+  drumSamples.kick[2] =await renderKick({sf:202.8,mid:68.6,ef:52,glide1:0.009,glide2:0.056,bodyAtk:0.0012,bodyPeak:1.12,clickAmt:1.05,clickDec:0.004,clickLp:3300,subPeak:0.4,subFreq:27,subDec:1.1,dur:0.32,drive:1.6});
   drumSamples.kick[12]=await renderKick({sf:160,ef:80,glide1:0.014,bodyAtk:0.002,clickAmt:0.55,clickDec:0.006,subPeak:0.3,subFreq:40,dur:0.18,drive:0.4});
-  drumSamples.kick[3] =await renderKick({sf:58,ef:43,glide1:0.07,bodyAtk:0.005,bodyPeak:1.0,clickAmt:0.30,subPeak:0.6,subFreq:27,dur:0.4});
-  drumSamples.kick[4] =await renderKick({sf:175,ef:43,glide1:0.07,bodyAtk:0.003,bodyPeak:1.35,clickAmt:0.62,clickDec:0.018,subPeak:0.45,dur:0.4,drive:1.0});
+  drumSamples.kick[3] =await renderKick({sf:58,ef:43,glide1:0.07,bodyAtk:0.005,bodyPeak:1.0,clickAmt:0.30,subPeak:0.6,subFreq:20.3,dur:0.4});
+  drumSamples.kick[4] =await renderKick({sf:175,ef:43,glide1:0.07,bodyAtk:0.003,bodyPeak:1.35,clickAmt:0.62,clickDec:0.018,subPeak:0.45,subFreq:61.25,dur:0.4,drive:1.0});
   drumSamples.kick[7] =await renderKick({sf:81.6,ef:48,glide1:0.026,bodyAtk:0.005,clickAmt:0.18,fmRatio:3.6,subPeak:0.45,subFreq:27,dur:0.4,drive:0.5});
-  drumSamples.kick[8] =await renderKick({sf:296.8,ef:53,glide1:0.040,bodyAtk:0.0015,clickAmt:0.65,clickDec:0.008,subPeak:0.25,dur:0.24,drive:1.0});
+  drumSamples.kick[8] =await renderKick({sf:296.8,ef:53,glide1:0.040,bodyAtk:0.0015,clickAmt:0.65,clickDec:0.008,subPeak:0.25,subFreq:103.9,dur:0.24,drive:1.0});
   drumSamples.kick[9] =await renderKick({sf:117.6,ef:49,glide1:0.020,bodyAtk:0.004,clickAmt:0.15,subPeak:0.25,subFreq:27,rumbleGain:0.55,dur:0.4,drive:0.9});
-  drumSamples.kick[10]=await renderKick({sf:90,ef:60,glide1:0.010,bodyAtk:0.001,clickAmt:0.95,clickDec:0.008,subPeak:0.15,subDec:0.5,dur:0.088});
-  drumSamples.kick[11]=await renderKick({sf:252,mid:84,ef:56,glide1:0.007,glide2:0.040,bodyAtk:0.0012,clickAmt:0.62,subPeak:0.25,dur:0.3,drive:3.5,clip:2.5});
+  drumSamples.kick[10]=await renderKick({sf:90,ef:60,glide1:0.010,bodyAtk:0.001,clickAmt:0.95,clickDec:0.008,subPeak:0.15,subFreq:31.5,subDec:0.5,dur:0.088});
+  drumSamples.kick[11]=await renderKick({sf:252,mid:84,ef:56,glide1:0.007,glide2:0.040,bodyAtk:0.0012,clickAmt:0.62,subPeak:0.25,subFreq:88.2,dur:0.3,drive:3.5,clip:2.5});
   drumSamples.kick[6] =await loadSample('Kick/428117__klavo1985__hard-kick-sample-one-shot.wav')||drumSamples.kick[2];
 
   // ── SNARE sources (id-keyed) ──
-  drumSamples.snare[1] =await renderSnare({snBody:178,body2Freq:334,pitchEndMul:0.82,pitchSeconds:0.018,bodyDecay:0.15,body2Decay:0.10,bodyPeak:0.72,body2Peak:0.38,noisePeak:0.44,noiseFreq:5200,noiseQ:0.75,noiseDecay:0.17,snapFreq:9000,snapPeak:0.06,snapDecSec:0.018});
-  drumSamples.snare[2] =await renderSnare({snBody:185,body2Freq:330,pitchEndMul:0.78,pitchSeconds:0.008,bodyDecay:0.077,body2Decay:0.059,bodyPeak:0.62,body2Peak:0.32,noisePeak:0.98,noiseFreq:5800,noiseQ:0.50,noiseDecay:0.098,snapFreq:7600,snapPeak:0.68,snapDecSec:0.012,driveMul:1.08});
-  drumSamples.snare[5] =await renderSnare({snBody:235,body2Freq:400,pitchEndMul:0.85,pitchSeconds:0.010,bodyDecay:0.07,body2Decay:0.056,bodyPeak:0.50,body2Peak:0.28,noisePeak:0.79,noiseFreq:4600,noiseQ:0.80,noiseDecay:0.105,snapFreq:8800,snapPeak:0.18,snapDecSec:0.012});
-  drumSamples.snare[6] =await renderSnare({snBody:285,body2Freq:460,pitchEndMul:0.88,pitchSeconds:0.008,bodyDecay:0.063,body2Decay:0.049,bodyPeak:0.62,body2Peak:0.15,noisePeak:0.75,noiseFreq:1900,noiseQ:1.30,noiseDecay:0.084,snapFreq:6800,snapPeak:0.15,snapDecSec:0.010,driveBake:0.3});
-  drumSamples.snare[7] =await renderSnare({snBody:455,body2Freq:1750,pitchEndMul:1.0,pitchSeconds:0.001,bodyDecay:0.031,body2Decay:0.022,bodyPeak:0.90,body2Peak:0.55,noisePeak:0.07,noiseFreq:3200,noiseQ:1.20,noiseDecay:0.030,snapFreq:6000,snapPeak:0.27,snapDecSec:0.006,bodyAttack:0.0008,driveBake:0.8});
-  drumSamples.snare[8] =await renderSnare({snBody:180,pitchEndMul:0.85,pitchSeconds:0.012,bodyDecay:0.11,bodyPeak:0.80,body2Peak:0,noisePeak:0.68,noiseFreq:3400,noiseQ:0.80,noiseDecay:0.13,snapFreq:8000,snapPeak:0.18,fmAmt:1.4,driveBake:0.6});
+  drumSamples.snare[1] =await renderSnare({snBody:178,body2Freq:334,pitchEndMul:0.82,pitchSeconds:0.018,bodyDecay:0.15,body2Decay:0.10,bodyPeak:0.72,body2Peak:0.38,noisePeak:0.44,noiseFreq:5200,noiseQ:0.75,noiseDecay:0.17,snapFreq:9000,snapPeak:0.05,snapDecSec:0.018});
+  drumSamples.snare[2] =await renderSnare({snBody:185,body2Freq:330,pitchEndMul:0.78,pitchSeconds:0.010,bodyDecay:0.077,body2Decay:0.059,bodyPeak:0.62,body2Peak:0.32,noisePeak:0.945,noiseFreq:3400,noiseQ:0.45,noiseDecay:0.098,snapFreq:7600,snapPeak:0.65,snapDecSec:0.012,driveMul:1.15});
+  drumSamples.snare[5] =await renderSnare({snBody:235,body2Freq:400,pitchEndMul:0.85,pitchSeconds:0.010,bodyDecay:0.07,body2Decay:0.056,bodyPeak:0.50,body2Peak:0.28,noisePeak:0.75,noiseFreq:4600,noiseQ:0.80,noiseDecay:0.105,snapFreq:8800,snapPeak:0.15,snapDecSec:0.012});
+  drumSamples.snare[6] =await renderSnare({snBody:285,body2Freq:460,pitchEndMul:0.88,pitchSeconds:0.008,bodyDecay:0.063,body2Decay:0.049,bodyPeak:0.62,body2Peak:0.15,noisePeak:0.725,noiseFreq:1900,noiseQ:1.30,noiseDecay:0.084,snapFreq:6800,snapPeak:0.125,snapDecSec:0.010,driveBake:0.3});
+  drumSamples.snare[7] =await renderSnare({snBody:455,body2Freq:1750,pitchEndMul:1.0,pitchSeconds:0.001,bodyDecay:0.031,body2Decay:0.022,bodyPeak:0.90,body2Peak:0.55,noisePeak:0.07,noiseFreq:3200,noiseQ:1.20,noiseDecay:0.030,snapFreq:6000,snapPeak:0.225,snapDecSec:0.006,bodyAttack:0.0008,driveBake:0.8});
+  drumSamples.snare[8] =await renderSnare({snBody:180,pitchEndMul:0.85,pitchSeconds:0.012,bodyDecay:0.11,bodyPeak:0.80,body2Peak:0,noisePeak:0.65,noiseFreq:3400,noiseQ:0.80,noiseDecay:0.13,snapFreq:8000,snapPeak:0.15,fmAmt:1.4,driveBake:0.6});
   drumSamples.snare[9] =await renderSnare({snBody:240,body2Freq:480,pitchEndMul:0.72,pitchSeconds:0.006,bodyDecay:0.049,body2Decay:0.039,bodyPeak:0.75,body2Peak:0.25,noisePeak:0.85,noiseFreq:5200,noiseQ:0.50,noiseDecay:0.154,snapFreq:9500,snapPeak:0.55,snapDecSec:0.016,bodyAttack:0.001,driveBake:0.8});
-  drumSamples.snare[10]=await renderSnare({snBody:190,pitchEndMul:0.80,bodyDecay:0.11,bodyPeak:0.60,body2Peak:0,noisePeak:0.95,noiseFreq:3300,noiseQ:0.42,noiseDecay:0.43,snapFreq:7000,snapPeak:0.18,gateSec:0.21,driveBake:0.4});
-  drumSamples.snare[3] =await renderSnare({clapMode:true,bodyPeak:0,noisePeak:0.71,noiseFreq:1200,noiseQ:0.7,snapFreq:5000,snapPeak:0.22,noiseDecay:0.105,noiseAttack:0.002,driveMul:0.75});
-  drumSamples.snare[11]=await renderSnare({clapMode:true,bodyPeak:0,noisePeak:0.78,noiseFreq:950,noiseQ:1.30,snapFreq:6500,snapPeak:0.33,noiseDecay:0.252,noiseAttack:0.002,clapOffsets:[0,0.008,0.016,0.024],driveMul:0.85});
+  drumSamples.snare[10]=await renderSnare({snBody:190,pitchEndMul:0.80,bodyDecay:0.11,bodyPeak:0.60,body2Peak:0,noisePeak:0.95,noiseFreq:3300,noiseQ:0.42,noiseDecay:0.43,snapFreq:7000,snapPeak:0.15,gateSec:0.21,driveBake:0.4});
+  drumSamples.snare[3] =await renderSnare({clapMode:true,bodyPeak:0,noisePeak:0.675,noiseFreq:1200,noiseQ:0.7,snapFreq:5000,snapPeak:0.22,noiseDecay:0.105,noiseAttack:0.002,driveMul:0.75});
+  drumSamples.snare[11]=await renderSnare({clapMode:true,bodyPeak:0,noisePeak:0.75,noiseFreq:950,noiseQ:1.30,snapFreq:6500,snapPeak:0.325,noiseDecay:0.252,noiseAttack:0.002,clapOffsets:[0,0.008,0.016,0.024],driveMul:0.85});
   drumSamples.snare[4] =drumSamples.snare[2];
 
   // ── HATS sources (id-keyed) ──
-  drumSamples.hats[1] =await renderHat({filtType:'highpass',filtFreq:6460,filtQ:0.55,metalGain:0.775,noiseGain:0.25,bankMul:3.2,dur:0.20});
-  drumSamples.hats[2] =await renderHat({filtType:'bandpass',filtFreq:7820,filtQ:1.15,metalGain:0.45,noiseGain:0.675,bankMul:0.944,dur:0.16});
-  drumSamples.hats[5] =await renderHat({filtType:'highpass',filtFreq:7225,filtQ:0.50,metalGain:0.725,noiseGain:0.225,bankMul:3.8,dur:0.14});
+  drumSamples.hats[1] =await renderHat({filtType:'highpass',filtFreq:6460,filtQ:0.55,metalGain:0.775*2.82,noiseGain:0.25,bank:[205.3,304.4,369.6,522.7,540,800],bankBp:7100,dur:0.20});
+  drumSamples.hats[2] =await renderHat({filtType:'highpass',filtFreq:6800,filtQ:0.50,metalGain:0.76,noiseGain:0.24,bank:[3680,5120,6610,7930,9480,11240],bankMul:0.944,dur:0.16}); // synthetic stand-in, replaced by the ROM below
+  drumSamples.hats[5] =await renderHat({filtType:'highpass',filtFreq:7225,filtQ:0.50,metalGain:0.725*3.35,noiseGain:0.225,bank:[246.416,308.02,367,418.16,440.4,627.24],bankBp:7100,dur:0.14});
   drumSamples.hats[9] =await renderHat({filtType:'highpass',filtFreq:5950,filtQ:0.55,fm:true,fmBases:[6100,7300,9200],fmRatio:1.414,fmIdx:5.0,metalGain:0.90,noiseGain:0.12,dur:0.16});
   drumSamples.hats[10]=await renderHat({filtType:'bandpass',filtFreq:11050,filtQ:6.0,noiseGain:1.0,dur:0.05});
   drumSamples.hats[3] =await renderHat({filtType:'bandpass',filtFreq:4080,filtQ:1.05,noiseGain:1.0,dur:0.30});
@@ -1906,6 +2672,13 @@ async function generateDrumSamples(){
   drumSamples.hats[7] =await renderHat({filtType:'bandpass',filtFreq:7480,filtQ:2.5,noiseGain:1.0,bursts:[0,0.014,0.030],dur:0.22});
   drumSamples.hats[8] =await renderHat({filtType:'highpass',filtFreq:4675,filtQ:0.38,fm:true,fmBases:[3420,5160,7610],fmRatio:1.387,fmIdx:3.5,metalGain:0.70,noiseGain:0.85,atk:0.006,dur:1.7});
   drumSamples.hats[4] =drumSamples.hats[2];
+  // Real TR-909 hi-hat ROM one-shots for HM_909 (closed / open) - both the worklet and the fallback path.
+  try{
+    const chB=await decodeB64Wav(ROM909_CH_B64), ohB=await decodeB64Wav(ROM909_OH_B64);
+    _rom909={ch:chB.getChannelData(0).slice(),oh:ohB.getChannelData(0).slice(),rate:chB.sampleRate};
+    drumSamples.hats[2]=chB; drumSamples.hatsOpen[2]=ohB;
+    _drumNodeList.forEach(n=>{ if(n._kind==='hats') n.port.postMessage({t:'rom',ch:_rom909.ch,oh:_rom909.oh,rate:_rom909.rate}); });
+  }catch(e){ console.warn('[909 ROM] decode failed, using synthetic hats',e); }
 
 }
 
@@ -1940,6 +2713,7 @@ async function startAudio(){
   unlock();try{await ctx.resume();}catch(e){}
   ensureLeadWorklet(); // load the LEAD voice AudioWorklet (idempotent)
   ensureFxWorklet();   // load the master-FX AudioWorklet (idempotent)
+  ensureDrumWorklet(); // load the drum-voice AudioWorklet (idempotent)
   if(ready)return;
   mComp=ctx.createDynamicsCompressor();
   mLimiter=ctx.createDynamicsCompressor();
@@ -2183,8 +2957,8 @@ function trigKickSample(t,outBus,vel=1){
   src.start(t);src.stop(t+dur+.05);
   autoClean([src],nodes,2.2,0);
 }
-function trigKick(t,outBus,vel=1){
-  if(kickMode>0){trigKickSample(t,outBus,vel);return;}
+function trigKick(t,outBus,vel=1,deg=0,acc=0,cut=0){
+  if(kickMode>0){ if(kickMode!==KM.SAMP&&trigKickWk(t,outBus,vel,deg,acc,cut))return; trigKickSample(t,outBus,vel);return; }
   if(!ready||P.kickAmp<=.001)return;
   const nodes=[];
   const sf=Math.max(20,440*Math.pow(2,(P.kickPitch-69)/12));
@@ -2255,8 +3029,8 @@ function trigSnareSample(t,outBus,vel=1){
   src.start(t);
   autoClean([src],nodes,2.2,1);
 }
-function trigSnare(t,outBus,vel=1){
-  if(snareMode>0){trigSnareSample(t,outBus,vel);return;}
+function trigSnare(t,outBus,vel=1,deg=0,acc=0,cut=0){
+  if(snareMode>0){ if(snareMode!==SM.SAMP&&trigSnareWk(t,outBus,vel,deg,acc,cut))return; trigSnareSample(t,outBus,vel);return; }
   if(!ready||P.snareAmp<=.001)return;
   const nodes=[];
   const d=Math.max(.04,P.snareDecay);
@@ -2298,7 +3072,7 @@ function trigSnare(t,outBus,vel=1){
 // ACC is linked to knob 2 (O.DC) value — when ACC on, use open hat sound
 function trigHatSample(t,subdiv,isAcc,outBus,vel=1){
   if(!ready||P.hatsAmp<=.001)return;
-  const buf=drumSamples.hats[hatsMode];if(!buf)return; // id-keyed (JUCE HM_*)
+  const buf=(isAcc&&drumSamples.hatsOpen[hatsMode])||drumSamples.hats[hatsMode];if(!buf)return; // id-keyed (JUCE HM_*); 909 = real ROM closed / open
   const stepDuration=sDur();
   const offsets=subdiv===1?[0,stepDuration*.5]:subdiv===2?[0,stepDuration/3,stepDuration*2/3]:[0];
   offsets.forEach(offset=>{
@@ -2326,8 +3100,9 @@ function trigHatSample(t,subdiv,isAcc,outBus,vel=1){
     autoClean([src],nodes,2.2,2);
   });
 }
-function trigHat(t,subdiv,isAcc,outBus,vel=1){
-  if(hatsMode>0){trigHatSample(t,subdiv,isAcc,outBus,vel);return;}
+function trigHat(t,subdiv,isAcc,outBus,vel=1,cut=0){
+  // Modes 1+: the per-step DEG value is a SEMITONE offset (JUCE drums); WAVE keeps its legacy roll subdivisions.
+  if(hatsMode>0){ if(hatsMode!==HM.SAMP&&trigHatWk(t,outBus,vel,subdiv,isAcc,cut))return; trigHatSample(t,subdiv,isAcc,outBus,vel);return; }
   if(!ready||P.hatsAmp<=.001)return;
   // subdiv: 0=normal 16th, 1=roll(fire twice), 2=triplet roll(fire 3 times)
   const stepDuration=sDur();
@@ -2772,9 +3547,9 @@ function fireNote(ci,s,t){
   if(!seqState.on[ci][s])return;
   const deg=seqState.deg[ci][s],acc=seqState.acc[ci][s],cut=seqState.cut[ci][s];
   const vol=(seqState.vol&&seqState.vol[ci]&&typeof seqState.vol[ci][s]==='number')?seqState.vol[ci][s]:1;
-  if(ci===0)trigKick(t,undefined,vol);
-  else if(ci===1)trigSnare(t,undefined,vol);
-  else if(ci===2)trigHat(t,deg,acc,undefined,vol); // deg=subdiv, acc=open/closed
+  if(ci===0)trigKick(t,undefined,vol,deg,acc,cut);
+  else if(ci===1)trigSnare(t,undefined,vol,deg,acc,cut);
+  else if(ci===2)trigHat(t,deg,acc,undefined,vol,cut); // deg=semitone (WAVE: subdiv), acc=open/closed
   else if(ci===3)trigBass(t,d2f(deg,'bassOct'),cut,undefined,vol);
   else if(ci===4)trigLead2(t,d2f(deg,'leadOct'),cut,acc,undefined,vol);
   else if(ci===5)trigArp(t,d2f(deg,'arpOct'),cut,undefined,vol);
@@ -2850,6 +3625,7 @@ function stopSeq(){
   });
   CH.forEach((_,ci)=>{const l=ledEls[ci];if(l)l.classList.remove('lit');});
   activeVoiceGroups.forEach(list=>{while(list.length)killVoiceGroup(list.shift(),.01);});
+  drumStopAll();
 }
  
 const vuPeaks=new Float32Array(8);
@@ -3439,8 +4215,12 @@ function makeDrumSrc(parent,chId,getV,setV,refreshArr){
   wrap.style.cssText='display:flex;flex-direction:column;align-items:center;gap:1px;flex-shrink:0;';
   const lbl=document.createElement('div');lbl.className='pgr-lbl';lbl.textContent='SRC';
   const btn=document.createElement('div');btn.className='drum-src-btn';btn.textContent=drumSoundLabel(chId,getV());
-  wrap.appendChild(lbl);wrap.appendChild(btn);parent.appendChild(wrap);
-  const refresh=()=>{btn.textContent=drumSoundLabel(chId,getV());};
+  wrap.appendChild(lbl);wrap.appendChild(btn);
+  // HUMANIZE (JUCE SynthEd toggle): OFF = noise re-seeded per hit, bit-identical hits; ON = free-running noise.
+  const hum=document.createElement('div');hum.className='drum-src-btn drum-hum';hum.textContent='HUM';hum.title='HUMANIZE - hit-to-hit variation (off = identical hits)';
+  hum.addEventListener('click',(e)=>{e.stopPropagation();drumHumanize[chId]=drumHumanize[chId]?0:1;hum.classList.toggle('on',!!drumHumanize[chId]);scheduleLivePatternSync&&scheduleLivePatternSync();});
+  wrap.appendChild(hum);parent.appendChild(wrap);
+  const refresh=()=>{btn.textContent=drumSoundLabel(chId,getV());hum.classList.toggle('on',!!drumHumanize[chId]);};
   (refreshArr||[]).push(refresh);
   const choose=(id)=>{setV(id);refresh();closeDrumMenu();scheduleLivePatternSync&&scheduleLivePatternSync();};
   btn.addEventListener('click',(e)=>{
@@ -4338,8 +5118,8 @@ function buildSeqRows(){
       degEl.textContent=seqState.deg[ci][s];
       degWrap.appendChild(degEl);
  
-      const getDegMin=()=>ci===2?0:-(sz-1);
-      const getDegMax=()=>ci===2?2:(sz-1);
+      const getDegMin=()=>ci<3?-24:-(sz-1);   // drums: semitone offset +-24 (JUCE)
+      const getDegMax=()=>ci<3?24:(sz-1);
       let dA=false,dY=0,dS=0,dMods=null;
       degWrap.addEventListener('pointerdown',e=>{
         if(e.button!==0)return;
@@ -4470,6 +5250,7 @@ function makeDefaultSnap(){
     cue:false,
     bpm,
     kickMode,snareMode,hatsMode,bassWT,padWTIdx,arpWT,
+    drumHum:{...drumHumanize},
     leadOsc1Wave,leadOsc2Wave,leadOscMode,leadLfoMode,leadLfoWave,leadLfoSync,leadLfoRetrig,leadLfoKey,
     midiInCh,leadAudioIn
   };
@@ -4492,6 +5273,7 @@ function snapshotCurrent(){
     bpm,
     swing:seqSwing,
     kickMode,snareMode,hatsMode,bassWT,padWTIdx,arpWT,
+    drumHum:{...drumHumanize},
     leadOsc1Wave,leadOsc2Wave,leadOscMode,leadLfoMode,leadLfoWave,leadLfoSync,leadLfoRetrig,leadLfoKey,
     midiInCh,leadAudioIn
   };
@@ -4516,6 +5298,7 @@ function restoreSnapshot(snap){
   if(snap.snareMode!==undefined)snareMode=snap.snareMode;
   if(snap.hatsMode!==undefined)hatsMode=snap.hatsMode;
   migrateDrumModes();
+  if(snap.drumHum)Object.assign(drumHumanize,snap.drumHum);
   if(snap.bassWT!==undefined)bassWT=snap.bassWT;
   if(snap.padWTIdx!==undefined)padWTIdx=snap.padWTIdx;
   if(snap.arpWT!==undefined)arpWT=snap.arpWT;
@@ -4901,6 +5684,7 @@ function makeFullBackup(){
     chordHarm,
     currentTheme,
     kickMode,snareMode,hatsMode,bassWT,padWTIdx,arpWT,
+    drumHum:{...drumHumanize},
     leadOsc1Wave,leadOsc2Wave,leadOscMode,leadLfoMode,leadLfoWave,leadLfoSync,leadLfoRetrig,leadLfoKey,
     midiInCh,leadAudioIn,
     ts:Date.now(),
@@ -4926,6 +5710,7 @@ function loadBackup(data){
   if(data.snareMode!==undefined)snareMode=data.snareMode;
   if(data.hatsMode!==undefined)hatsMode=data.hatsMode;
   migrateDrumModes();
+  if(data.drumHum)Object.assign(drumHumanize,data.drumHum);
   if(data.bassWT!==undefined)bassWT=data.bassWT;
   if(data.padWTIdx!==undefined)padWTIdx=data.padWTIdx;
   if(data.arpWT!==undefined)arpWT=data.arpWT;
@@ -6779,12 +7564,12 @@ window.pickCueOut=async function(){
     const bp=deck==='A'?djA_P:djB_P;
     const octs=deck==='A'?djA_oct:djB_oct;
     const scale=deck==='A'?djA_scale:djB_scale;
-    if(ci===0){const sv={...P};Object.assign(P,bp);trigKick(t,ob);Object.assign(P,sv);}
-    else if(ci===1){const sv={...P};Object.assign(P,bp);trigSnare(t,ob);Object.assign(P,sv);}
+    if(ci===0){const sv={...P};Object.assign(P,bp);trigKick(t,ob,1,deg,acc,cut);Object.assign(P,sv);}
+    else if(ci===1){const sv={...P};Object.assign(P,bp);trigSnare(t,ob,1,deg,acc,cut);Object.assign(P,sv);}
     else{
       // direct calls: swap synchronously
       const sv={...P};Object.assign(P,bp);
-      if(ci===2)trigHat(t,deg,acc,ob);
+      if(ci===2)trigHat(t,deg,acc,ob,1,cut);
       else if(ci===3)trigBass(t,djDeckD2f(deg,'bassOct',octs,scale),cut,ob);
       else if(ci===4)trigLead2(t,djDeckD2f(deg,'leadOct',octs,scale),cut,acc,ob);
       else if(ci===5)trigArp(t,djDeckD2f(deg,'arpOct',octs,scale),cut,ob);
@@ -7016,8 +7801,8 @@ window.pickCueOut=async function(){
           degEl.textContent=state?state.deg[ci][s]:0;
           degWrap.appendChild(degEl);
           let dA=false,dY=0,dS=0;
-          const degMin=()=>ci===2?0:-(size()-1);
-          const degMax=()=>ci===2?2:(size()-1);
+          const degMin=()=>ci<3?-24:-(size()-1);
+          const degMax=()=>ci<3?24:(size()-1);
           degWrap.addEventListener('pointerdown',e=>{const st=deckState();if(!st)return;dA=true;dY=e.clientY;dS=st.deg[ci][s];degWrap.setPointerCapture(e.pointerId);e.preventDefault();});
           degWrap.addEventListener('pointermove',e=>{
             const st=deckState();if(!dA||!st)return;
