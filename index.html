@@ -645,10 +645,17 @@ body.snow .rlbl{background:var(--s1);border-right-color:#8aaac8;}
 /* Loading bar: holds the button's place until the demo can start (see _load). */
 .ts-load{display:none;width:min(340px,72vw);margin:0 auto;height:54px;}
 #tapStart.loading .ts-btn{display:none;}
+/* The instrument is not drawn until TAP TO START is on screen: drawing it behind the
+   overlay held up every frame for a second or more, and the bar stood still. */
+body:has(#tapStart.cover)>:not(#tapStart){visibility:hidden;}
 #tapStart.loading .ts-load{display:block;}
-.ts-track{height:10px;border-radius:5px;background:var(--s2);overflow:hidden;}
-.ts-fill{height:100%;border-radius:5px;background:var(--accent);transform-origin:left;transform:scaleX(0);transition:transform .2s linear;}
-.ts-eta{display:flex;justify-content:space-between;margin-top:12px;font-family:var(--fh);font-size:16px;letter-spacing:2px;color:var(--t1);}
+.ts-track{position:relative;height:10px;border-radius:5px;background:var(--s2);overflow:hidden;}
+.ts-track::after{content:'';position:absolute;inset:0;background:linear-gradient(90deg,transparent 30%,rgba(255,255,255,.35) 50%,transparent 70%);
+  transform:translateX(-100%);animation:tsShine 1.3s linear infinite;}
+@keyframes tsShine{to{transform:translateX(100%);}}
+@media (prefers-reduced-motion:reduce){.ts-track::after{display:none;}}
+.ts-fill{height:100%;border-radius:5px;background:var(--accent);transform-origin:left;transform:scaleX(0);will-change:transform;}
+.ts-eta{margin-top:12px;font-family:var(--fh);font-size:16px;letter-spacing:2px;color:var(--t1);}
 .ts-hint{margin-top:22px;color:var(--t3);font-size:13px;line-height:1.5;letter-spacing:.4px;}
 .ts-rotate{display:none;margin-top:18px;color:var(--accent);font-family:var(--fh);
   font-size:12px;letter-spacing:2px;}
@@ -699,14 +706,14 @@ body.snow .rlbl{background:var(--s1);border-right-color:#8aaac8;}
      synchronous user-gesture unlock (silent <audio> + AudioContext.resume)
      then hides the overlay. This is the only reliable way to get audio on
      iOS Safari (silent-switch routing) and embedded mobile iframes. -->
-<div id="tapStart" class="loading" aria-hidden="false" role="dialog" aria-label="Start audio">
+<div id="tapStart" class="loading cover" aria-hidden="false" role="dialog" aria-label="Start audio">
   <div class="ts-inner">
     <img class="ts-logo" src="gur_logo.png" alt="GUR">
     <div class="ts-sub">DJ LIVE SEQUENCER</div>
     <button class="ts-btn" id="tapStartBtn" type="button">TAP TO START</button>
     <div class="ts-load">
       <div class="ts-track" id="tsTrack" role="progressbar" aria-label="Loading demo" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="ts-fill" id="tsFill"></div></div>
-      <div class="ts-eta"><span id="tsEta">LOADING</span><span id="tsPct">0%</span></div>
+      <div class="ts-eta"><span id="tsEta">LOADING</span></div>
     </div>
     <div class="ts-hint">Web Audio needs a gesture to start.<br>Best in Chrome / Edge / Firefox - desktop or landscape mobile.</div>
     <div class="ts-rotate">↻ ROTATE TO LANDSCAPE</div>
@@ -714,31 +721,39 @@ body.snow .rlbl{background:var(--s1);border-right-color:#8aaac8;}
 </div>
 <script>
 /* LOADING BAR - runs before the tap, while the rest of this page is still arriving.
-   First half: page download, paced by how long the last visit took. Second half:
-   real audio start-up steps (loadTick). TAP TO START replaces it when all is ready. */
+   The page's own thread is blocked for much of that time, so the bar is NOT moved from
+   code: it is one transform animation, which the browser keeps running on its
+   compositor thread, timed from how long the last visit took. done() runs it to the
+   end. The countdown text is ordinary code and may lag for a moment. */
 window._load=(function(){
-  const KEY='GUR_V1_ready_ms',$=id=>document.getElementById(id);
-  let guess=2500,audio=-1,audioT0=0,shown=0,secs=Infinity;
-  try{guess=Math.max(500,Math.min(30000,+localStorage.getItem(KEY)||2500));}catch(e){}
-  function paint(){
-    const t=performance.now(); // since the page was requested
-    const real=audio<0?Math.min(.5,t/guess*.8):.5+audio*.5;
-    shown=Math.max(shown,Math.min(1,real));
-    const left=audio>.2?(t-audioT0)/audio*(1-audio):guess-t;
+  const KEY='GUR_V1_ready_ms',AKEY='GUR_V1_audio_ms',$=id=>document.getElementById(id),fill=$('tsFill');
+  const saved=(k,d)=>{let v=0;try{v=+localStorage.getItem(k);}catch(e){}return Math.max(300,Math.min(30000,v||d));};
+  const audioMs=saved(AKEY,1200);
+  let end=Math.max(saved(KEY,2500),performance.now()+500),audioT0=0,secs=Infinity;
+  const at=()=>new DOMMatrixReadOnly(getComputedStyle(fill).transform).a;
+  const X=v=>'scaleX('+v+')';
+  // 85% at the estimate, then an ever slower creep. Never retimed once it runs: any
+  // change made while the page thread is busy shows up as a jump.
+  const est=end-performance.now();
+  fill.animate([{transform:X(0)},{transform:X(.85),offset:1/12},{transform:X(.93),offset:2/12},{transform:X(.97),offset:4/12},{transform:X(.99)}],{duration:est*12,fill:'forwards'});
+  function text(){
+    const left=end-performance.now();
     secs=Math.min(secs,Math.max(1,Math.ceil(left/1000)));
-    $('tsFill').style.transform='scaleX('+shown+')';
-    $('tsTrack').setAttribute('aria-valuenow',Math.round(shown*100));
-    $('tsPct').textContent=Math.round(shown*100)+'%';
     $('tsEta').textContent=left<-300?'ALMOST READY':'READY IN '+secs+' SEC';
+    $('tsTrack').setAttribute('aria-valuenow',Math.round(at()*100));
   }
-  const timer=setInterval(paint,100);
-  paint();
+  const timer=setInterval(text,100);
+  text();
   return{
-    audio(p){if(audio<0)audioT0=performance.now();audio=p;paint();},
-    done(ok){
+    audio(){audioT0=performance.now();end=audioT0+audioMs;text();},
+    async done(ok){
+      const t=performance.now();
       clearInterval(timer);
-      if(ok)try{localStorage.setItem(KEY,Math.round(performance.now()));}catch(e){}
+      if(ok)try{localStorage.setItem(KEY,Math.round(t));localStorage.setItem(AKEY,Math.round(t-audioT0));}catch(e){}
+      fill.animate([{transform:X(at())},{transform:X(1)}],{duration:180,fill:'forwards'});
+      await new Promise(r=>setTimeout(r,200));
       $('tapStart').classList.remove('loading');
+      setTimeout(()=>$('tapStart')?.classList.remove('cover'),120); // button first, then the instrument behind it
     }
   };
 })();
@@ -2755,10 +2770,10 @@ function applyMasterDynamics(){
   }
 }
  
-/* Start-up progress for the loading bar at the top of the page (window._load). */
+/* Start-up steps still to come; preload() waits for all of them. Bar: window._load. */
 const LOAD_STEPS=35; // 29 drum renders + 1 sample + 2 hat ROMs + 3 worklets
 let loadDone=0,loading=false;
-function loadTick(){loadDone++;if(loading)_load.audio(Math.min(1,loadDone/LOAD_STEPS));}
+function loadTick(){loadDone++;}
 // Lets the browser draw the bar; the timer covers a hidden tab, where rAF stops.
 function loadFrame(){
   if(!loading)return Promise.resolve();
@@ -2766,7 +2781,7 @@ function loadFrame(){
 }
 // Everything that needs no tap: build the audio on a still-suspended context.
 async function preload(){
-  loading=true;_load.audio(0);
+  loading=true;_load.audio();
   const slow=new Promise(r=>setTimeout(r,8000)); // never lock anyone out: a tap can finish the job
   const work=(async()=>{
     await prepareAudio();
