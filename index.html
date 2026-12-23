@@ -6,10 +6,10 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
 <title>GUR-V1</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/lamejs/1.2.1/lame.min.js"></script>
+<script async src="https://cdnjs.cloudflare.com/ajax/libs/lamejs/1.2.1/lame.min.js"></script><!-- MP3 export only -->
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Inter:wght@400;500;600&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Inter:wght@400;500;600&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;}
 :root{
@@ -642,8 +642,7 @@ body.snow .rlbl{background:var(--s1);border-right-color:#8aaac8;}
 .ts-btn:hover,.ts-btn:focus-visible{
   transform:translateY(-1px);box-shadow:0 14px 36px -10px rgba(99,215,212,.75);outline:none;}
 .ts-btn:active{transform:translateY(1px);}
-.ts-btn:disabled{opacity:.45;cursor:default;}
-/* Loading bar: takes the button's place after the tap (see loadTick). */
+/* Loading bar: holds the button's place until the demo can start (see _load). */
 .ts-load{display:none;width:min(340px,72vw);margin:0 auto;height:54px;}
 #tapStart.loading .ts-btn{display:none;}
 #tapStart.loading .ts-load{display:block;}
@@ -700,11 +699,11 @@ body.snow .rlbl{background:var(--s1);border-right-color:#8aaac8;}
      synchronous user-gesture unlock (silent <audio> + AudioContext.resume)
      then hides the overlay. This is the only reliable way to get audio on
      iOS Safari (silent-switch routing) and embedded mobile iframes. -->
-<div id="tapStart" aria-hidden="false" role="dialog" aria-label="Load demo">
+<div id="tapStart" class="loading" aria-hidden="false" role="dialog" aria-label="Start audio">
   <div class="ts-inner">
     <img class="ts-logo" src="gur_logo.png" alt="GUR">
     <div class="ts-sub">DJ LIVE SEQUENCER</div>
-    <button class="ts-btn" id="tapStartBtn" type="button" disabled>TAP TO LOAD DEMO</button>
+    <button class="ts-btn" id="tapStartBtn" type="button">TAP TO START</button>
     <div class="ts-load">
       <div class="ts-track" id="tsTrack" role="progressbar" aria-label="Loading demo" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="ts-fill" id="tsFill"></div></div>
       <div class="ts-eta"><span id="tsEta">LOADING</span><span id="tsPct">0%</span></div>
@@ -713,6 +712,37 @@ body.snow .rlbl{background:var(--s1);border-right-color:#8aaac8;}
     <div class="ts-rotate">↻ ROTATE TO LANDSCAPE</div>
   </div>
 </div>
+<script>
+/* LOADING BAR - runs before the tap, while the rest of this page is still arriving.
+   First half: page download, paced by how long the last visit took. Second half:
+   real audio start-up steps (loadTick). TAP TO START replaces it when all is ready. */
+window._load=(function(){
+  const KEY='GUR_V1_ready_ms',$=id=>document.getElementById(id);
+  let guess=2500,audio=-1,audioT0=0,shown=0,secs=Infinity;
+  try{guess=Math.max(500,Math.min(30000,+localStorage.getItem(KEY)||2500));}catch(e){}
+  function paint(){
+    const t=performance.now(); // since the page was requested
+    const real=audio<0?Math.min(.5,t/guess*.8):.5+audio*.5;
+    shown=Math.max(shown,Math.min(1,real));
+    const left=audio>.2?(t-audioT0)/audio*(1-audio):guess-t;
+    secs=Math.min(secs,Math.max(1,Math.ceil(left/1000)));
+    $('tsFill').style.transform='scaleX('+shown+')';
+    $('tsTrack').setAttribute('aria-valuenow',Math.round(shown*100));
+    $('tsPct').textContent=Math.round(shown*100)+'%';
+    $('tsEta').textContent=left<-300?'ALMOST READY':'READY IN '+secs+' SEC';
+  }
+  const timer=setInterval(paint,100);
+  paint();
+  return{
+    audio(p){if(audio<0)audioT0=performance.now();audio=p;paint();},
+    done(ok){
+      clearInterval(timer);
+      if(ok)try{localStorage.setItem(KEY,Math.round(performance.now()));}catch(e){}
+      $('tapStart').classList.remove('loading');
+    }
+  };
+})();
+</script>
 
 <!-- PHONE PANEL TABS — fixed, rotation-matched. Only shown on portrait phones.
      Flips the zoomed view (ALL / SYNTH / SEQ) and keeps PLAY + BPM reachable
@@ -2725,46 +2755,43 @@ function applyMasterDynamics(){
   }
 }
  
-/* LOADING BAR - every finished piece of start-up work calls loadTick(). The time left
-   comes from the pace so far, starting from how long the last load took here. */
+/* Start-up progress for the loading bar at the top of the page (window._load). */
 const LOAD_STEPS=35; // 29 drum renders + 1 sample + 2 hat ROMs + 3 worklets
-const LOAD_KEY='GUR_V1_load_ms';
-let loadDone=0,loadT0=0,loadGuess=1500,loadShown=Infinity;
-function loadBegin(){
-  try{loadGuess=Math.max(400,Math.min(20000,+localStorage.getItem(LOAD_KEY)||1500));}catch(e){}
-  loadT0=performance.now();
-  document.getElementById('tapStart')?.classList.add('loading');
-  loadPaint();
-}
-function loadTick(){loadDone++;loadPaint();}
-function loadPaint(){
-  const fill=document.getElementById('tsFill');
-  if(!loadT0||!fill)return;
-  const p=Math.min(1,loadDone/LOAD_STEPS),ms=performance.now()-loadT0;
-  const total=p>0?loadGuess*(1-p)+(ms/p)*p:loadGuess;
-  const left=p>=1?0:Math.max(1,Math.ceil((total-ms)/1000));
-  loadShown=Math.min(loadShown,left); // the countdown never goes back up
-  fill.style.transform='scaleX('+p+')';
-  document.getElementById('tsTrack').setAttribute('aria-valuenow',Math.round(p*100));
-  document.getElementById('tsPct').textContent=Math.round(p*100)+'%';
-  document.getElementById('tsEta').textContent=loadShown>0?'STARTS IN '+loadShown+' SEC':'STARTING';
-}
+let loadDone=0,loading=false;
+function loadTick(){loadDone++;if(loading)_load.audio(Math.min(1,loadDone/LOAD_STEPS));}
 // Lets the browser draw the bar; the timer covers a hidden tab, where rAF stops.
 function loadFrame(){
-  if(!loadT0||ready)return Promise.resolve();
+  if(!loading)return Promise.resolve();
   return new Promise(r=>{const t=setTimeout(r,60);requestAnimationFrame(()=>setTimeout(()=>{clearTimeout(t);r();},0));});
 }
-async function loadFinish(){
-  // Worklets load alongside; give a slow one a moment so the first bar has its real sound.
-  for(let i=0;i<60&&ready&&loadDone<LOAD_STEPS;i++)await new Promise(r=>setTimeout(r,50));
-  if(ready)try{localStorage.setItem(LOAD_KEY,Math.round(performance.now()-loadT0));}catch(e){}
-  loadDone=LOAD_STEPS;loadPaint();
-  await new Promise(r=>setTimeout(r,200)); // let the bar reach the end
+// Everything that needs no tap: build the audio on a still-suspended context.
+async function preload(){
+  loading=true;_load.audio(0);
+  const slow=new Promise(r=>setTimeout(r,8000)); // never lock anyone out: a tap can finish the job
+  const work=(async()=>{
+    await prepareAudio();
+    // A slow worklet gets a moment, so the first bar already has its real sound.
+    for(let i=0;i<40&&loadDone<LOAD_STEPS;i++)await new Promise(r=>setTimeout(r,50));
+  })().catch(e=>console.log('[audio] preload failed:',e&&e.message));
+  await Promise.race([work,slow]);
+  loading=false;_load.done(ready);
 }
 
-async function startAudio(){
+function makeCtx(){
   if(!ctx)ctx=new(window.AudioContext||window.webkitAudioContext)();
+}
+let audioBuild=null; // one build, shared by the preload and any early startAudio()
+function prepareAudio(){
+  makeCtx();
+  if(!audioBuild)audioBuild=buildAudio().catch(e=>{audioBuild=null;throw e;});
+  return audioBuild;
+}
+async function startAudio(){
+  makeCtx();
   unlock();try{await ctx.resume();}catch(e){}
+  await prepareAudio();
+}
+async function buildAudio(){
   await loadFrame();
   ensureLeadWorklet(); // load the LEAD voice AudioWorklet (idempotent)
   ensureFxWorklet();   // load the master-FX AudioWorklet (idempotent)
@@ -2848,7 +2875,7 @@ document.addEventListener('DOMContentLoaded',()=>{
   // Audio to the ringer channel — playback works but you hear nothing. The
   // workaround for both: in a single user-gesture frame, (1) play a muted
   // <audio> element to claim the media volume channel and (2) call
-  // startAudio() which creates+resumes the AudioContext.
+  // startAudio() which resumes the AudioContext (already built by preload()).
   const overlay=document.getElementById('tapStart');
   const btn=document.getElementById('tapStartBtn');
   let _started=false;
@@ -2859,7 +2886,6 @@ document.addEventListener('DOMContentLoaded',()=>{
 
   async function bootAudio(){
     if(_started)return; _started=true;
-    loadBegin();
     // 1. Media-channel anchor — MUST happen in the gesture frame.
     try{
       const a=new Audio();a.preload='auto';a.playsInline=true;a.loop=true;
@@ -2869,7 +2895,6 @@ document.addEventListener('DOMContentLoaded',()=>{
     }catch(e){}
     // 2. Web Audio create + resume — also in the gesture frame.
     try{await startAudio();}catch(e){console.log('[audio] start failed:',e&&e.message);}
-    await loadFinish();
     if(window._siteBeat&&ready&&!playing)togglePlay(); // beat brought from the website
     // 3. Dismiss the overlay only after audio actually came up.
     if(overlay){
@@ -2880,7 +2905,6 @@ document.addEventListener('DOMContentLoaded',()=>{
   }
 
   if(btn){
-    btn.disabled=false; // a tap before the page is fully here would do nothing
     btn.addEventListener('click',bootAudio);
     btn.addEventListener('touchend',e=>{e.preventDefault();bootAudio();},{passive:false});
   }
@@ -2891,6 +2915,7 @@ document.addEventListener('DOMContentLoaded',()=>{
       if(ctx && ctx.state==='suspended') ctx.resume().catch(()=>{});
     },{passive:true,capture:true});
   });
+  preload();
 });
  
 function mkIR(dur,dc){
@@ -8118,7 +8143,7 @@ window.pickCueOut=async function(){
 /* ═══════════════════════════════════════════════════════════
    BEAT FROM THE WEBSITE - TRY DEMO on the site's sequencer opens this page with
    #beat=<JSON> (serialize() in the site's js/play.js). It lands in the first free
-   pattern, next to any saved session, and plays once the demo has loaded.
+   pattern, next to any saved session, and plays after TAP TO START.
    The link can come from anywhere: every value is checked before use.
 ═══════════════════════════════════════════════════════════ */
 (function importSiteBeat(){
