@@ -2813,6 +2813,7 @@ document.addEventListener('DOMContentLoaded',()=>{
     }catch(e){}
     // 2. Web Audio create + resume — also in the gesture frame.
     try{await startAudio();}catch(e){console.log('[audio] start failed:',e&&e.message);}
+    if(window._siteBeat&&ready&&!playing)togglePlay(); // beat brought from the website
     // 3. Dismiss the overlay only after audio actually came up.
     if(overlay){
       overlay.classList.add('gone');
@@ -4112,7 +4113,7 @@ function makeKnob(parent,lbl,key,mn,mx2,df,ci,sz,colOverride){
   setV(norm);
 
   uiRefresh.push(()=>{
-    const rv=P[key]||df;
+    const rv=P[key]??df;
     norm=Math.max(0,Math.min(1,(rv-mn)/(mx2-mn)));
     vl.textContent=fmt(rv);draw();
   });
@@ -8054,6 +8055,78 @@ window.pickCueOut=async function(){
   window._djIsSourceDj=function(){return djAudioSource==='dj';};
   updateDjSourceSwitch();
   window.openDJ=openDJ;window.closeDJ=closeDJ;window.toggleDJ=toggleDJ;window.djSyncB=djSyncB;window.djResetB=djResetB;window.setDjAudioSource=setDjAudioSource;
+})();
+
+/* ═══════════════════════════════════════════════════════════
+   BEAT FROM THE WEBSITE - TRY DEMO on the site's sequencer opens this page with
+   #beat=<JSON> (serialize() in the site's js/play.js). It lands in the first free
+   pattern, next to any saved session, and plays after TAP TO START.
+   The link can come from anywhere: every value is checked before use.
+═══════════════════════════════════════════════════════════ */
+(function importSiteBeat(){
+  try{
+    const m=/^#beat=(.+)$/.exec(location.hash);
+    if(!m)return;
+    history.replaceState(null,'',location.pathname+location.search); // a reload must not import again
+    const b=JSON.parse(decodeURIComponent(m[1]));
+    const num=(v,lo,hi,d)=>typeof v==='number'&&isFinite(v)?Math.max(lo,Math.min(hi,v)):d;
+    const fx=(c,k,d)=>num(b.fx&&b.fx[c]&&b.fx[c][k],0,100,d);
+    const seq=mkSeq();
+    ['kick','snare','hats'].forEach((c,ci)=>{
+      String(b[c]||'').slice(0,16).split('').forEach((ch,s)=>{
+        if(!/[xXoO]/.test(ch))return;
+        seq.on[ci][s]=1;
+        seq.vol[ci][s]=ch===ch.toUpperCase()?1:.7;
+        if(ci===2&&/[oO]/.test(ch))seq.acc[ci][s]=1; // hats ACC = open
+      });
+    });
+    // Bass: note names to scale degrees. Use a scale that holds every note, and the
+    // octave that keeps the degrees closest to the editable range.
+    const NN=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'],notes=[];
+    String(b.bass||'').trim().split(/\s+/).slice(0,16).forEach((n,s)=>{
+      const q=/^([A-G]#?)([0-8])(!?)$/.exec(n);
+      if(q&&NN.includes(q[1]))notes.push({s,n:NN.indexOf(q[1])+(+q[2]+1)*12,v:q[3]?1:.7});
+    });
+    const pc=n=>(n%12+3)%12; // semitones above A, the demo's root
+    const scale=['minor','major','chromatic'].find(k=>notes.every(o=>SCALES[k].steps.includes(pc(o.n))));
+    const sc=SCALES[scale],degAt=(n,oct)=>{const d=n-(21+oct*12);return Math.floor(d/12)*sc.size+sc.steps.indexOf(((d%12)+12)%12);};
+    const reach=oct=>Math.max(0,...notes.map(o=>Math.abs(degAt(o.n,oct))));
+    const oct=[1,2,3].reduce((a,o)=>reach(o)<reach(a)?o:a,1);
+    notes.forEach(o=>{seq.on[3][o.s]=1;seq.deg[3][o.s]=degAt(o.n,oct);seq.vol[3][o.s]=o.v;});
+
+    const snap=snapshotCurrent(),tempo=num(b.bpm,40,240,124),open=Math.pow(2,(fx('bass','cut',50)-50)/20);
+    snap.seq=seq;snap.len=new Array(8).fill(16);snap.scale=scale;snap.oct.bassOct=oct;
+    snap.bpm=tempo;snap.swing=num(b.swing,0,.5,0)*2; // here 1 = half a step
+    const off=Array.isArray(b.off)?b.off:[];
+    snap.mute=CH.map(c=>off.includes(c.id));
+    Object.assign(snap.params,{
+      kickReverb:fx('kick','rev',0)/100,snareReverb:fx('snare','rev',0)/100,
+      hatVerb:fx('hats','rev',0)/100,hatDly:fx('hats','dly',0)/100,
+      bassVerb:fx('bass','rev',0)/100,bassRes:fx('bass','res',25)/100*.9,
+      bassCut:Math.max(60,Math.min(5000,180*open)),bassEnv:Math.min(4000,920*open),
+      chFxDlyTime:(60/tempo)*.75
+    });
+
+    // Keep a saved session: bring its patterns back and take the first free slot.
+    const ov=document.getElementById('backupOverlay');
+    let slot=0,old=null;
+    try{old=JSON.parse(localStorage.getItem(BACKUP_KEY));}catch(e){}
+    if(old&&Array.isArray(old.bank)){
+      const same=JSON.stringify(seq.on)+JSON.stringify(seq.deg);
+      const used=i=>{const p=old.bank[i];return !!(p&&p.seq&&p.seq.on.some(r=>r.some(Boolean)));};
+      const twin=i=>used(i)&&JSON.stringify(old.bank[i].seq.on)+JSON.stringify(old.bank[i].seq.deg)===same;
+      const ids=bank.map((_,i)=>i),free=ids.find(i=>twin(i)||!used(i));
+      if(free!==undefined){
+        old.bank.forEach((p,i)=>{if(i<BANK_SIZE&&p)bank[i]=p;});
+        slot=free;
+        if(ov)ov.classList.remove('open');
+      } // every pattern is taken: leave the RESTORE question on screen
+    }
+    bank[slot]=snap;
+    loadPat(slot);
+    window._siteBeat=true;
+    setMsg('YOUR BEAT IS IN PATTERN '+(slot+1));
+  }catch(e){console.warn('[beat link]',e);}
 })();
 </script>
 
