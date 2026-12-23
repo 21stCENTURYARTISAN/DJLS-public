@@ -729,13 +729,14 @@ window._load=(function(){
   const KEY='GUR_V1_ready_ms',AKEY='GUR_V1_audio_ms',$=id=>document.getElementById(id),fill=$('tsFill');
   const saved=(k,d)=>{let v=0;try{v=+localStorage.getItem(k);}catch(e){}return Math.max(300,Math.min(30000,v||d));};
   const audioMs=saved(AKEY,1200);
-  let end=Math.max(saved(KEY,2500),performance.now()+500),audioT0=0,secs=Infinity;
+  let end=Math.max(saved(KEY,4000),performance.now()+500),audioT0=0,secs=Infinity;
   const at=()=>new DOMMatrixReadOnly(getComputedStyle(fill).transform).a;
   const X=v=>'scaleX('+v+')';
-  // 85% at the estimate, then an ever slower creep. Never retimed once it runs: any
+  // Eases out: 73% at the estimate, 92% at twice that, so a slow computer still sees it
+  // moving instead of parked near the end. Never retimed once it runs: any
   // change made while the page thread is busy shows up as a jump.
   const est=end-performance.now();
-  fill.animate([{transform:X(0)},{transform:X(.85),offset:1/12},{transform:X(.93),offset:2/12},{transform:X(.97),offset:4/12},{transform:X(.99)}],{duration:est*12,fill:'forwards'});
+  fill.animate(Array.from({length:41},(_,i)=>({transform:X(.99*(1-Math.exp(-1.3*i/5)))})),{duration:est*8,fill:'forwards'});
   function text(){
     const left=end-performance.now();
     secs=Math.min(secs,Math.max(1,Math.ceil(left/1000)));
