@@ -642,6 +642,14 @@ body.snow .rlbl{background:var(--s1);border-right-color:#8aaac8;}
 .ts-btn:hover,.ts-btn:focus-visible{
   transform:translateY(-1px);box-shadow:0 14px 36px -10px rgba(99,215,212,.75);outline:none;}
 .ts-btn:active{transform:translateY(1px);}
+.ts-btn:disabled{opacity:.45;cursor:default;}
+/* Loading bar: takes the button's place after the tap (see loadTick). */
+.ts-load{display:none;width:min(340px,72vw);margin:0 auto;height:54px;}
+#tapStart.loading .ts-btn{display:none;}
+#tapStart.loading .ts-load{display:block;}
+.ts-track{height:10px;border-radius:5px;background:var(--s2);overflow:hidden;}
+.ts-fill{height:100%;border-radius:5px;background:var(--accent);transform-origin:left;transform:scaleX(0);transition:transform .2s linear;}
+.ts-eta{display:flex;justify-content:space-between;margin-top:12px;font-family:var(--fh);font-size:16px;letter-spacing:2px;color:var(--t1);}
 .ts-hint{margin-top:22px;color:var(--t3);font-size:13px;line-height:1.5;letter-spacing:.4px;}
 .ts-rotate{display:none;margin-top:18px;color:var(--accent);font-family:var(--fh);
   font-size:12px;letter-spacing:2px;}
@@ -692,12 +700,16 @@ body.snow .rlbl{background:var(--s1);border-right-color:#8aaac8;}
      synchronous user-gesture unlock (silent <audio> + AudioContext.resume)
      then hides the overlay. This is the only reliable way to get audio on
      iOS Safari (silent-switch routing) and embedded mobile iframes. -->
-<div id="tapStart" aria-hidden="false" role="dialog" aria-label="Start audio">
+<div id="tapStart" aria-hidden="false" role="dialog" aria-label="Load demo">
   <div class="ts-inner">
     <img class="ts-logo" src="gur_logo.png" alt="GUR">
     <div class="ts-sub">DJ LIVE SEQUENCER</div>
-    <button class="ts-btn" id="tapStartBtn" type="button">TAP TO START</button>
-    <div class="ts-hint">Web Audio needs a gesture to start.<br>Best in Chrome / Edge / Firefox — desktop or landscape mobile.</div>
+    <button class="ts-btn" id="tapStartBtn" type="button" disabled>TAP TO LOAD DEMO</button>
+    <div class="ts-load">
+      <div class="ts-track" id="tsTrack" role="progressbar" aria-label="Loading demo" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="ts-fill" id="tsFill"></div></div>
+      <div class="ts-eta"><span id="tsEta">LOADING</span><span id="tsPct">0%</span></div>
+    </div>
+    <div class="ts-hint">Web Audio needs a gesture to start.<br>Best in Chrome / Edge / Firefox - desktop or landscape mobile.</div>
     <div class="ts-rotate">↻ ROTATE TO LANDSCAPE</div>
   </div>
 </div>
@@ -1483,7 +1495,7 @@ function ensureLeadWorklet(){
   // "AbortError: Unable to load a worklet's module", which silently forced the
   // MIX-only fallback (→ FM/SYNC sounded like MIX, LFO dead). data: URLs load in
   // every tested environment; blob is kept only as a last-ditch fallback.
-  const load=(url)=>ctx.audioWorklet.addModule(url).then(()=>{leadWorkletReady=true;});
+  const load=(url)=>ctx.audioWorklet.addModule(url).then(()=>{leadWorkletReady=true;loadTick();});
   try{
     const dataUrl='data:application/javascript;base64,'+btoa(unescape(encodeURIComponent(LEAD_WORKLET_SRC)));
     load(dataUrl).catch(()=>{
@@ -2195,7 +2207,7 @@ function ensureDrumWorklet(){
   if(drumWorkletTried||!ctx||!ctx.audioWorklet)return;
   drumWorkletTried=true;
   // data: URL first (blob: worklets are blocked on opaque origins - see ensureLeadWorklet).
-  const load=(url)=>ctx.audioWorklet.addModule(url).then(()=>{drumWorkletReady=true;});
+  const load=(url)=>ctx.audioWorklet.addModule(url).then(()=>{drumWorkletReady=true;loadTick();});
   try{
     load('data:application/javascript;base64,'+btoa(unescape(encodeURIComponent(DRUM_WORKLET_SRC)))).catch(()=>{
       try{ load(URL.createObjectURL(new Blob([DRUM_WORKLET_SRC],{type:'application/javascript'}))).catch(e=>console.warn('drum worklet failed',e)); }
@@ -2531,7 +2543,10 @@ async function generateDrumSamples(){
   async function renderBuf(dur,buildGraph){
     const off=new OfflineAudioContext(1,Math.ceil(sr*dur),sr);
     buildGraph(off);
-    return await off.startRendering();
+    const buf=await off.startRendering();
+    loadTick();
+    if(loadDone%3===0)await loadFrame();
+    return buf;
   }
   // ── Parametric drum renderers (port the JUCE KickVoice/SnareVoice/HatsVoice
   // mode characters into one-shot OfflineAudioContext graphs, keyed by JUCE id).
@@ -2647,6 +2662,7 @@ async function generateDrumSamples(){
   drumSamples.kick[10]=await renderKick({sf:90,ef:60,glide1:0.010,bodyAtk:0.001,clickAmt:0.95,clickDec:0.008,subPeak:0.15,subFreq:31.5,subDec:0.5,dur:0.088});
   drumSamples.kick[11]=await renderKick({sf:252,mid:84,ef:56,glide1:0.007,glide2:0.040,bodyAtk:0.0012,clickAmt:0.62,subPeak:0.25,subFreq:88.2,dur:0.3,drive:3.5,clip:2.5});
   drumSamples.kick[6] =await loadSample('Kick/428117__klavo1985__hard-kick-sample-one-shot.wav')||drumSamples.kick[2];
+  loadTick();
 
   // ── SNARE sources (id-keyed) ──
   drumSamples.snare[1] =await renderSnare({snBody:178,body2Freq:334,pitchEndMul:0.82,pitchSeconds:0.018,bodyDecay:0.15,body2Decay:0.10,bodyPeak:0.72,body2Peak:0.38,noisePeak:0.44,noiseFreq:5200,noiseQ:0.75,noiseDecay:0.17,snapFreq:9000,snapPeak:0.05,snapDecSec:0.018});
@@ -2675,6 +2691,7 @@ async function generateDrumSamples(){
   // Real TR-909 hi-hat ROM one-shots for HM_909 (closed / open) - both the worklet and the fallback path.
   try{
     const chB=await decodeB64Wav(ROM909_CH_B64), ohB=await decodeB64Wav(ROM909_OH_B64);
+    loadTick();loadTick();
     _rom909={ch:chB.getChannelData(0).slice(),oh:ohB.getChannelData(0).slice(),rate:chB.sampleRate};
     drumSamples.hats[2]=chB; drumSamples.hatsOpen[2]=ohB;
     _drumNodeList.forEach(n=>{ if(n._kind==='hats') n.port.postMessage({t:'rom',ch:_rom909.ch,oh:_rom909.oh,rate:_rom909.rate}); });
@@ -2708,9 +2725,47 @@ function applyMasterDynamics(){
   }
 }
  
+/* LOADING BAR - every finished piece of start-up work calls loadTick(). The time left
+   comes from the pace so far, starting from how long the last load took here. */
+const LOAD_STEPS=35; // 29 drum renders + 1 sample + 2 hat ROMs + 3 worklets
+const LOAD_KEY='GUR_V1_load_ms';
+let loadDone=0,loadT0=0,loadGuess=1500,loadShown=Infinity;
+function loadBegin(){
+  try{loadGuess=Math.max(400,Math.min(20000,+localStorage.getItem(LOAD_KEY)||1500));}catch(e){}
+  loadT0=performance.now();
+  document.getElementById('tapStart')?.classList.add('loading');
+  loadPaint();
+}
+function loadTick(){loadDone++;loadPaint();}
+function loadPaint(){
+  const fill=document.getElementById('tsFill');
+  if(!loadT0||!fill)return;
+  const p=Math.min(1,loadDone/LOAD_STEPS),ms=performance.now()-loadT0;
+  const total=p>0?loadGuess*(1-p)+(ms/p)*p:loadGuess;
+  const left=p>=1?0:Math.max(1,Math.ceil((total-ms)/1000));
+  loadShown=Math.min(loadShown,left); // the countdown never goes back up
+  fill.style.transform='scaleX('+p+')';
+  document.getElementById('tsTrack').setAttribute('aria-valuenow',Math.round(p*100));
+  document.getElementById('tsPct').textContent=Math.round(p*100)+'%';
+  document.getElementById('tsEta').textContent=loadShown>0?'STARTS IN '+loadShown+' SEC':'STARTING';
+}
+// Lets the browser draw the bar; the timer covers a hidden tab, where rAF stops.
+function loadFrame(){
+  if(!loadT0||ready)return Promise.resolve();
+  return new Promise(r=>{const t=setTimeout(r,60);requestAnimationFrame(()=>setTimeout(()=>{clearTimeout(t);r();},0));});
+}
+async function loadFinish(){
+  // Worklets load alongside; give a slow one a moment so the first bar has its real sound.
+  for(let i=0;i<60&&ready&&loadDone<LOAD_STEPS;i++)await new Promise(r=>setTimeout(r,50));
+  if(ready)try{localStorage.setItem(LOAD_KEY,Math.round(performance.now()-loadT0));}catch(e){}
+  loadDone=LOAD_STEPS;loadPaint();
+  await new Promise(r=>setTimeout(r,200)); // let the bar reach the end
+}
+
 async function startAudio(){
   if(!ctx)ctx=new(window.AudioContext||window.webkitAudioContext)();
   unlock();try{await ctx.resume();}catch(e){}
+  await loadFrame();
   ensureLeadWorklet(); // load the LEAD voice AudioWorklet (idempotent)
   ensureFxWorklet();   // load the master-FX AudioWorklet (idempotent)
   ensureDrumWorklet(); // load the drum-voice AudioWorklet (idempotent)
@@ -2804,6 +2859,7 @@ document.addEventListener('DOMContentLoaded',()=>{
 
   async function bootAudio(){
     if(_started)return; _started=true;
+    loadBegin();
     // 1. Media-channel anchor — MUST happen in the gesture frame.
     try{
       const a=new Audio();a.preload='auto';a.playsInline=true;a.loop=true;
@@ -2813,6 +2869,7 @@ document.addEventListener('DOMContentLoaded',()=>{
     }catch(e){}
     // 2. Web Audio create + resume — also in the gesture frame.
     try{await startAudio();}catch(e){console.log('[audio] start failed:',e&&e.message);}
+    await loadFinish();
     if(window._siteBeat&&ready&&!playing)togglePlay(); // beat brought from the website
     // 3. Dismiss the overlay only after audio actually came up.
     if(overlay){
@@ -2823,6 +2880,7 @@ document.addEventListener('DOMContentLoaded',()=>{
   }
 
   if(btn){
+    btn.disabled=false; // a tap before the page is fully here would do nothing
     btn.addEventListener('click',bootAudio);
     btn.addEventListener('touchend',e=>{e.preventDefault();bootAudio();},{passive:false});
   }
@@ -5880,7 +5938,7 @@ function ensureFxWorklet(){
   if(fxWorkletTried||!ctx||!ctx.audioWorklet)return;
   fxWorkletTried=true;
   // data: URL, not blob: - same opaque-origin constraint as the lead voice.
-  const load=(url)=>ctx.audioWorklet.addModule(url).then(()=>{fxWorkletReady=true;});
+  const load=(url)=>ctx.audioWorklet.addModule(url).then(()=>{fxWorkletReady=true;loadTick();});
   try{
     load('data:application/javascript;base64,'+btoa(unescape(encodeURIComponent(FX_WORKLET_SRC)))).catch(()=>{
       try{ load(URL.createObjectURL(new Blob([FX_WORKLET_SRC],{type:'application/javascript'}))).catch(e=>console.warn('fx worklet failed',e)); }
@@ -8060,7 +8118,7 @@ window.pickCueOut=async function(){
 /* ═══════════════════════════════════════════════════════════
    BEAT FROM THE WEBSITE - TRY DEMO on the site's sequencer opens this page with
    #beat=<JSON> (serialize() in the site's js/play.js). It lands in the first free
-   pattern, next to any saved session, and plays after TAP TO START.
+   pattern, next to any saved session, and plays once the demo has loaded.
    The link can come from anywhere: every value is checked before use.
 ═══════════════════════════════════════════════════════════ */
 (function importSiteBeat(){
